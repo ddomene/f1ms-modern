@@ -1,0 +1,20 @@
+[project]
+name = "f1ms-worker"
+version = "1.0.0"
+description = "Async ARQ Redis worker for F1MS Modern Grand Prix batch simulations."
+requires-python = ">=3.11"
+dependencies = [
+    "f1ms-api",
+    "arq>=0.26.1",
+    "redis>=5.2",
+]
+
+[tool.uv.sources]
+f1ms-api = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/f1ms_worker"]
