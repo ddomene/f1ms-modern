@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="bg" cx="78%" cy="18%" r="85%">
+      <stop offset="0%" stop-color="#1e293b" />
+      <stop offset="55%" stop-color="#111622" />
+      <stop offset="100%" stop-color="#090b10" />
+    </radialGradient>
+    <linearGradient id="f1red" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff2b24" />
+      <stop offset="100%" stop-color="#c80500" />
+    </linearGradient>
+    <linearGradient id="bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e10600" />
+      <stop offset="65%" stop-color="#ff1e17" />
+      <stop offset="100%" stop-color="#00d2be" />
+    </linearGradient>
+  </defs>
+
+  <!-- Carbon rounded badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#273145" stroke-width="2" />
+
+  <!-- Top broadcast telemetry stripe -->
+  <rect x="12" y="8.5" width="40" height="3" rx="1.5" fill="url(#bar)" />
+
+  <!-- Italic F (white titanium) -->
+  <path d="M 14.5 17 H 37.5 L 35.2 23.2 H 21.4 L 20.1 29.2 H 32.8 L 30.6 35.2 H 18.8 L 16.4 45.5 H 9.2 Z" fill="#f1f5f9" />
+
+  <!-- Italic 1 (F1 Red) -->
+  <path d="M 41.2 17 H 52.2 L 46.6 45.5 H 39.2 L 43.5 23.4 H 38.6 Z" fill="url(#f1red)" />
+
+  <!-- Live Cyan Telemetry Trace -->
+  <path d="M 11 52.5 H 25.5 L 29.5 47.8 L 33.8 55.2 L 37.8 50.6 L 41 52.5 H 52.5" fill="none" stroke="#00d2be" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="52.5" cy="52.5" r="2.7" fill="#00d2be" />
+</svg>

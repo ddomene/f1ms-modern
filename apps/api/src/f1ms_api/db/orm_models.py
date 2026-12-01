@@ -140,3 +140,22 @@ class ScoutPoolEntry(Base):
     attributes_json: Mapped[str] = mapped_column(Text, default="{}")
     scouted_by_json: Mapped[str] = mapped_column(Text, default="[]")
     hired_by_team_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class SeasonArchive(Base):
+    __tablename__ = "season_archives"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    championship_id: Mapped[str] = mapped_column(ForeignKey("championships.id", ondelete="CASCADE"), index=True)
+    season_year: Mapped[int] = mapped_column(Integer)
+    era: Mapped[str] = mapped_column(String(32))
+    completed_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    total_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    champion_driver_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    champion_driver_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    champion_team_code: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    champion_team_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    wdc_json: Mapped[str] = mapped_column(Text, default="[]")
+    wcc_json: Mapped[str] = mapped_column(Text, default="[]")
+    rollover_report_json: Mapped[str] = mapped_column(Text, default="{}")
+    archived_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

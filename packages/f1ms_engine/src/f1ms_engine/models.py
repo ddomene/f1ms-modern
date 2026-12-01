@@ -85,6 +85,11 @@ class StaffRole(StrEnum):
     RACE_ENGINEER = "RACE_ENGINEER"
 
 
+class CommentaryDensity(StrEnum):
+    BALANCED = "BALANCED"
+    EXHAUSTIVE = "EXHAUSTIVE"
+
+
 AERO_PARTS: frozenset[PartType] = frozenset(
     {PartType.FRONT_WING, PartType.REAR_WING, PartType.FLOOR, PartType.SIDEPODS}
 )
@@ -344,6 +349,7 @@ class PitCrew:
     fatigue: float = 15.0
     training_focus: PitFocus = PitFocus.BALANCED
     experience: float = 75.0
+    last_trained_round_count: int = -1
 
 
 @dataclass(slots=True)
@@ -397,6 +403,18 @@ class PowerUnitSpec:
     units_used: dict[str, int] = field(
         default_factory=lambda: {"ice": 1, "turbo": 1, "ers": 1, "gearbox": 1}
     )
+    car_wear: dict[str, dict[str, float]] = field(
+        default_factory=lambda: {
+            "1": {"ice": 0.0, "turbo": 0.0, "ers": 0.0, "gearbox": 0.0},
+            "2": {"ice": 0.0, "turbo": 0.0, "ers": 0.0, "gearbox": 0.0},
+        }
+    )
+    car_units_used: dict[str, dict[str, int]] = field(
+        default_factory=lambda: {
+            "1": {"ice": 1, "turbo": 1, "ers": 1, "gearbox": 1},
+            "2": {"ice": 1, "turbo": 1, "ers": 1, "gearbox": 1},
+        }
+    )
     next_season_research: dict[str, float] = field(
         default_factory=lambda: {p.value: 0.0 for p in PowerUnitPart}
     )
@@ -407,13 +425,38 @@ class PowerUnitSpec:
     def set_part(self, part: PowerUnitPart, value: float) -> None:
         setattr(self, part.value, round(max(20.0, min(100.0, value)), 2))
 
-    @property
-    def effective_power(self) -> float:
+    def wear_for_seat(self, seat: int) -> dict[str, float]:
+        key = str(seat)
+        if key not in self.car_wear or not self.car_wear[key]:
+            self.car_wear[key] = dict(self.wear)
+        return self.car_wear[key]
+
+    def units_used_for_seat(self, seat: int) -> dict[str, int]:
+        key = str(seat)
+        if key not in self.car_units_used or not self.car_units_used[key]:
+            self.car_units_used[key] = dict(self.units_used)
+        return self.car_units_used[key]
+
+    def sync_aggregate_wear(self) -> None:
+        w1 = self.wear_for_seat(1)
+        w2 = self.wear_for_seat(2)
+        u1 = self.units_used_for_seat(1)
+        u2 = self.units_used_for_seat(2)
+        for comp in ("ice", "turbo", "ers", "gearbox"):
+            self.wear[comp] = round((w1.get(comp, 0.0) + w2.get(comp, 0.0)) / 2.0, 1)
+            self.units_used[comp] = max(u1.get(comp, 1), u2.get(comp, 1))
+
+    def effective_power_for_seat(self, seat: int) -> float:
         base = 0.36 * self.ice + 0.22 * self.turbo + 0.24 * self.ers + 0.18 * self.gearbox
         mapping_bonus = (self.ers_mapping - 75.0) * 0.12
-        avg_wear = sum(self.wear.values()) / max(1, len(self.wear))
+        seat_w = self.wear_for_seat(seat)
+        avg_wear = sum(seat_w.values()) / max(1, len(seat_w))
         wear_penalty = max(0.0, (avg_wear - 35.0) * 0.18)
         return round(max(30.0, base + mapping_bonus - wear_penalty), 2)
+
+    @property
+    def effective_power(self) -> float:
+        return round((self.effective_power_for_seat(1) + self.effective_power_for_seat(2)) / 2.0, 2)
 
 
 @dataclass(slots=True)
@@ -422,6 +465,18 @@ class SponsorContract:
     per_gp_payout_usd: int
     objective_type: str  # "Q3_APPEARANCE" | "BOTH_POINTS" | "PODIUM" | "WIN" | "TOP5"
     objective_bonus_usd: int
+
+
+@dataclass(slots=True)
+class PendingUpgrade:
+    id: str
+    target_category: str  # "CAR" | "POWER_UNIT"
+    part_name: str
+    kind: str  # "DESIGN" | "MANUFACTURE"
+    rating_gain: float
+    new_spec_version: int
+    gps_remaining: int
+    summary: str = ""
 
 
 @dataclass(slots=True)
@@ -449,6 +504,7 @@ class Team:
     car: CarSpec = field(default_factory=CarSpec)
     power_unit: PowerUnitSpec = field(default_factory=PowerUnitSpec)
     sponsors: list[SponsorContract] = field(default_factory=list)
+    pending_upgrades: list[PendingUpgrade] = field(default_factory=list)
 
     def race_drivers(self) -> list[Driver]:
         return sorted([d for d in self.drivers if d.seat in (1, 2)], key=lambda d: d.seat)
@@ -481,6 +537,14 @@ class Circuit:
     drs_zones: int
     ideal_setup: CarSetup = field(default_factory=CarSetup)
     svg_points: list[tuple[float, float]] = field(default_factory=list)
+    fia_grade: str = "Grade 1"
+    category: str = "F1_CURRENT"  # F1_CURRENT | F1_2000_2025 | GRADE_1_NON_F1 | OVAL_NA
+    f1_years: str = ""
+    sector_landmarks: tuple[str, str, str] = (
+        "el primer sector",
+        "el segundo sector",
+        "el tramo final del trazado",
+    )
 
 
 @dataclass(slots=True)
@@ -554,6 +618,7 @@ class QualifyingResult:
     session_name: str
     weather: Weather
     entries: list[QualifyingEntry]
+    commentary: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -637,6 +702,7 @@ class DriverRaceResult:
     dnf_reason: str | None = None
     rating: float = 7.0
     overtakes_made: int = 0
+    laps_down: int = 0
     stints: list[dict[str, Any]] = field(default_factory=list)
 
 

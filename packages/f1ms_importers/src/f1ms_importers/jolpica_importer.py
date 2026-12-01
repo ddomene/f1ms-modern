@@ -148,7 +148,11 @@ def get_offline_season_preset(season_year: int = 2025) -> ImportedSeasonBundle:
                 [("FIS", "Giancarlo Fisichella", 5, "ITA", 25, 85), ("WUR", "Alexander Wurz", 6, "AUT", 24, 80)],
                 ("Pat Symonds", "Nick Wirth", "David Richards", "Alan Permane", "Simon Rennie"), 46_000_000),
         ]
-        slugs = ["melbourne", "interlagos", "imola", "barcelona", "monaco", "montreal", "silverstone", "spielberg", "hockenheim", "hungaroring", "spa", "monza", "suzuka"]
+        slugs = [
+            "melbourne", "interlagos", "imola", "barcelona", "monaco", "montreal",
+            "magny-cours", "silverstone", "spielberg", "hockenheim", "hungaroring",
+            "spa", "monza", "nurburgring", "suzuka",
+        ]
         calendar = [{"round": i + 1, "gp_name": f"GP {CIRCUITS_BY_SLUG[s].country}", "circuit_slug": s, "is_sprint": False} for i, s in enumerate(slugs)]
         return ImportedSeasonBundle(1998, "offline-preset", EraPreset.F1_1990S, teams, calendar)
 
@@ -173,7 +177,11 @@ def get_offline_season_preset(season_year: int = 2025) -> ImportedSeasonBundle:
                 [("BUT", "Jenson Button", 3, "GBR", 25, 88), ("SAT", "Takuma Sato", 4, "JPN", 28, 79)],
                 ("Geoff Willis", "Willem Toet", "Gil de Ferran", "Andrew Shovlin", "Jock Clear"), 54_000_000),
         ]
-        slugs = ["melbourne", "sepang", "bahrain", "imola", "barcelona", "monaco", "montreal", "silverstone", "hockenheim", "hungaroring", "monza", "spa", "interlagos", "suzuka", "shanghai"]
+        slugs = [
+            "melbourne", "sepang", "bahrain", "imola", "barcelona", "monaco", "nurburgring",
+            "montreal", "indianapolis", "magny-cours", "silverstone", "hockenheim",
+            "hungaroring", "istanbul", "monza", "spa", "interlagos", "suzuka", "shanghai",
+        ]
         calendar = [{"round": i + 1, "gp_name": f"GP {CIRCUITS_BY_SLUG[s].country}", "circuit_slug": s, "is_sprint": False} for i, s in enumerate(slugs)]
         return ImportedSeasonBundle(2005, "offline-preset", EraPreset.F1_2000S, teams, calendar)
 
@@ -211,14 +219,22 @@ def get_offline_season_preset(season_year: int = 2025) -> ImportedSeasonBundle:
             ("James Key", "Stefan Ströhlein", "Beat Zehnder", "Steven Petrik", "Jose Manuel Lopez"), 45_000_000),
     ]
     sprint_slugs = {"shanghai", "miami", "spa", "austin", "interlagos", "lusail"}
+    base_tracks = list(CIRCUITS_CATALOG[:24])
+    if season_year >= 2026:
+        # 2026 F1 calendar introduces Madring (Madrid) in place of Imola
+        base_tracks = [CIRCUITS_BY_SLUG["madring"] if c.slug == "imola" else c for c in base_tracks]
     calendar = [
         {
             "round": idx + 1,
-            "gp_name": f"Gran Premio de {c.country}",
+            "gp_name": (
+                "Gran Premio de Madrid"
+                if c.slug == "madring"
+                else f"Gran Premio de {c.country}"
+            ),
             "circuit_slug": c.slug,
             "is_sprint": c.slug in sprint_slugs,
         }
-        for idx, c in enumerate(CIRCUITS_CATALOG[:24])
+        for idx, c in enumerate(base_tracks)
     ]
     return ImportedSeasonBundle(season_year, "offline-preset", _era_for_year(season_year), teams, calendar)
 
@@ -316,7 +332,7 @@ async def import_season_from_jolpica(season_year: int, timeout_s: float = 10.0) 
             for r in races:
                 c_info = r["Circuit"]
                 matched: Circuit = match_circuit_by_name(
-                    c_info.get("circuitName", ""),
+                    f"{r.get('raceName', '')} {c_info.get('circuitName', '')}",
                     c_info.get("Location", {}).get("country", ""),
                 )
                 calendar.append(

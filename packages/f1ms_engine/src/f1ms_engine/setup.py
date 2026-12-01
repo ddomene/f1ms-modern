@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import zlib
 
 from f1ms_engine.models import (
     CarSetup,
@@ -50,7 +51,8 @@ def evaluate_practice_setup(
     seed: int,
 ) -> PracticeDriverReport:
     """Run FP1-FP3 simulation for one car and return Race Engineer setup feedback."""
-    rng = random.Random(seed ^ (hash(driver.code) & 0xFFFF_FFFF))
+    driver_hash = zlib.crc32(driver.code.encode("utf-8")) & 0xFFFF_FFFF
+    rng = random.Random(seed ^ driver_hash)
     setup = submitted_setup.clamped()
     target = driver_target_setup(circuit, driver)
 

@@ -21,6 +21,7 @@ from f1ms_engine.models import (
     ErsMode,
     HeadOfAero,
     PaceMode,
+    PendingUpgrade,
     PitCrew,
     PitFocus,
     PowerUnitSpec,
@@ -53,6 +54,7 @@ def team_to_state_dict(team: Team) -> dict[str, Any]:
         "car": asdict(team.car),
         "power_unit": asdict(team.power_unit),
         "sponsors": [asdict(s) for s in team.sponsors],
+        "pending_upgrades": [asdict(u) for u in team.pending_upgrades],
     }
 
 
@@ -61,6 +63,16 @@ def record_to_team(rec: TeamRecord) -> Team:
     pit_raw = dict(data.get("pit_crew") or {})
     focus_val = pit_raw.pop("training_focus", PitFocus.BALANCED.value)
     pit_crew = PitCrew(**pit_raw, training_focus=PitFocus(focus_val)) if pit_raw else PitCrew()
+
+    pu_raw = dict(data.get("power_unit") or {})
+    if pu_raw:
+        if "car_wear" not in pu_raw and "wear" in pu_raw:
+            pu_raw["car_wear"] = {"1": dict(pu_raw["wear"]), "2": dict(pu_raw["wear"])}
+        if "car_units_used" not in pu_raw and "units_used" in pu_raw:
+            pu_raw["car_units_used"] = {"1": dict(pu_raw["units_used"]), "2": dict(pu_raw["units_used"])}
+        power_unit = PowerUnitSpec(**pu_raw)
+    else:
+        power_unit = PowerUnitSpec()
 
     return Team(
         id=rec.id,
@@ -80,8 +92,9 @@ def record_to_team(rec: TeamRecord) -> Team:
         scouting=ScoutingDept(**data["scouting"]) if data.get("scouting") else ScoutingDept(),
         pit_crew=pit_crew,
         car=CarSpec(**data["car"]) if data.get("car") else CarSpec(),
-        power_unit=PowerUnitSpec(**data["power_unit"]) if data.get("power_unit") else PowerUnitSpec(),
+        power_unit=power_unit,
         sponsors=[SponsorContract(**s) for s in data.get("sponsors", [])],
+        pending_upgrades=[PendingUpgrade(**u) for u in data.get("pending_upgrades", [])],
     )
 
 
@@ -142,25 +155,57 @@ def strategy_to_dict(sheet: TeamStrategySheet) -> dict[str, Any]:
     }
 
 
-def strategy_from_dict(data: dict[str, Any], fallback_code: str = "") -> TeamStrategySheet:
+_SETUP_FIELDS = (
+    "front_wing_angle",
+    "rear_wing_angle",
+    "camber_stability",
+    "suspension_height",
+    "differential_brakes",
+)
+
+
+def strategy_from_dict(
+    data: dict[str, Any], fallback_code: str = "", allow_grid_penalties: bool = True
+) -> TeamStrategySheet:
+    if not isinstance(data, dict):
+        raise ValueError("El objeto 'strategy' debe ser un diccionario JSON válido.")
     plans: dict[int, CarPlan] = {}
-    for seat_str, pdata in (data.get("car_plans") or {}).items():
+    car_plans_raw = data.get("car_plans") or {}
+    if not isinstance(car_plans_raw, dict):
+        raise ValueError("'car_plans' debe ser un diccionario indexado por asiento (1 o 2).")
+    for seat_str, pdata in car_plans_raw.items():
+        if not isinstance(pdata, dict):
+            raise ValueError(f"Plan de coche inválido para asiento '{seat_str}'.")
         seat = int(seat_str)
+        if seat not in (1, 2):
+            raise ValueError(f"Asiento inválido: '{seat_str}' (solo 1 o 2).")
+        setup_raw = pdata.get("setup") or {}
+        if not isinstance(setup_raw, dict):
+            raise ValueError(f"Setup inválido para coche #{seat}.")
+        setup_kwargs = {k: int(setup_raw[k]) for k in _SETUP_FIELDS if k in setup_raw}
         plans[seat] = CarPlan(
             seat=seat,
-            driver_code=pdata.get("driver_code", f"C{seat}"),
+            driver_code=str(pdata.get("driver_code", f"C{seat}")).upper()[:4],
             start_compound=Compound(pdata.get("start_compound", "Medium")),
             pace=PaceMode(pdata.get("pace", "Standard")),
             ers=ErsMode(pdata.get("ers", "Neutral")),
             engine=EngineMode(pdata.get("engine", "Standard")),
             fuel_load_kg=float(pdata.get("fuel_load_kg", 105.0)),
-            setup=CarSetup(**(pdata.get("setup") or {})),
+            setup=CarSetup(**setup_kwargs),
         )
-    pens = {int(k): int(v) for k, v in (data.get("grid_penalties") or {}).items()}
+    pens: dict[int, int] = {}
+    if allow_grid_penalties:
+        for k, v in (data.get("grid_penalties") or {}).items():
+            pen_val = int(v)
+            if pen_val > 0:
+                pens[int(k)] = pen_val
+    raw_orders_val = data.get("raw_orders") or []
+    if not isinstance(raw_orders_val, list):
+        raise ValueError("'raw_orders' debe ser una lista de órdenes.")
     return TeamStrategySheet(
-        team_code=data.get("team_code") or fallback_code,
+        team_code=str(data.get("team_code") or fallback_code),
         car_plans=plans,
-        raw_orders=list(data.get("raw_orders") or []),
+        raw_orders=[str(line) for line in raw_orders_val],
         grid_penalties=pens,
     )
 

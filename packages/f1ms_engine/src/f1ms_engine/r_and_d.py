@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
 
 from f1ms_engine.models import (
     AERO_PARTS,
     ChampionshipRules,
     PartType,
+    PendingUpgrade,
     PowerUnitPart,
     ProjectKind,
     Team,
@@ -37,6 +39,7 @@ class DevelopmentOutcome:
     new_part_rating: float = 0.0
     new_spec_version: int = 1
     gps_required: int = 1
+    pending_delivery: bool = False
 
 
 _CAR_PART_COSTS: dict[str, int] = {
@@ -58,6 +61,11 @@ _PU_PART_COSTS: dict[str, int] = {
     "reliability": 1_100_000,
 }
 
+VALID_CAR_PARTS: frozenset[str] = frozenset(_CAR_PART_COSTS.keys())
+CORE_PU_PARTS: frozenset[str] = frozenset(p.value for p in PowerUnitPart)
+CUSTOMER_PU_PARTS: frozenset[str] = frozenset({"cooling_package", "ers_mapping", "reliability"})
+VALID_PU_PARTS: frozenset[str] = CORE_PU_PARTS | CUSTOMER_PU_PARTS
+
 
 def compute_atr_allocation(constructor_position: int, total_teams: int, base_atr: float = 100.0) -> tuple[float, int]:
     """FIA sliding-scale ATR wind-tunnel hours & CFD runs: lower WCC position gets more aero time."""
@@ -69,10 +77,63 @@ def compute_atr_allocation(constructor_position: int, total_teams: int, base_atr
     return round(base_atr * scale, 1), int(round(40 * scale))
 
 
+def _apply_upgrade_to_team(team: Team, upgrade: PendingUpgrade) -> tuple[float, int]:
+    """Commit a completed factory upgrade onto the team's active car or power unit."""
+    if upgrade.kind == ProjectKind.MANUFACTURE.value:
+        if upgrade.target_category == "CAR":
+            part_enum = PartType(upgrade.part_name)
+            new_val = round(min(100.0, team.car.get_part(part_enum) + upgrade.rating_gain), 2)
+            team.car.set_part(part_enum, new_val)
+            ver = team.car.spec_versions.get(upgrade.part_name, 1)
+            return new_val, ver
+        team.power_unit.reliability = round(min(100.0, team.power_unit.reliability + upgrade.rating_gain * 1.4), 2)
+        new_val = float(getattr(team.power_unit, upgrade.part_name, team.power_unit.reliability))
+        return round(new_val, 2), 1
+
+    # DESIGN upgrade
+    if upgrade.target_category == "CAR":
+        part_enum = PartType(upgrade.part_name)
+        new_val = round(min(100.0, team.car.get_part(part_enum) + upgrade.rating_gain), 2)
+        team.car.set_part(part_enum, new_val)
+        ver = max(team.car.spec_versions.get(upgrade.part_name, 1) + 1, upgrade.new_spec_version)
+        team.car.spec_versions[upgrade.part_name] = ver
+        return new_val, ver
+
+    cur_val = float(getattr(team.power_unit, upgrade.part_name))
+    new_val = round(min(100.0, cur_val + upgrade.rating_gain), 2)
+    setattr(team.power_unit, upgrade.part_name, new_val)
+    return new_val, 1
+
+
+def deliver_pending_upgrades(team: Team) -> list[str]:
+    """Advance factory R&D lead-time by 1 completed GP and install any upgrades reaching 0 GPs left."""
+    if not team.pending_upgrades:
+        return []
+    delivered: list[str] = []
+    remaining: list[PendingUpgrade] = []
+    for up in team.pending_upgrades:
+        up.gps_remaining -= 1
+        if up.gps_remaining <= 0:
+            new_val, ver = _apply_upgrade_to_team(team, up)
+            if up.kind == ProjectKind.MANUFACTURE.value:
+                delivered.append(
+                    f"Lote de fabricación de {up.part_name} instalado en pista (+{up.rating_gain} afinación, nivel {new_val})."
+                )
+            else:
+                delivered.append(
+                    f"Evolución {up.part_name} Spec-{ver} entregada en fábrica (+{up.rating_gain} pts, nivel actual {new_val})."
+                )
+        else:
+            remaining.append(up)
+    team.pending_upgrades = remaining
+    return delivered
+
+
 def execute_development_project(
     team: Team,
     req: DevelopmentProjectRequest,
     rules: ChampionshipRules,
+    immediate: bool = False,
 ) -> DevelopmentOutcome:
     """Validate and execute a Design, Manufacture, or Research project respecting staff roles & Cost Cap."""
     eng = team.engineering
@@ -88,10 +149,14 @@ def execute_development_project(
             message="No hay suficientes horas de túnel de viento (ATR) o corridas CFD disponibles.",
         )
 
-    # Customer teams cannot redesign core works PU hardware, only cooling / ERS maps / reliability
+    # Strict whitelist validation prevents arbitrary attribute mutation (e.g. is_works_manufacturer)
     if req.target_category == "POWER_UNIT":
-        core_pu = {p.value for p in PowerUnitPart}
-        if req.part_name in core_pu and not team.power_unit.is_works_manufacturer:
+        if req.part_name not in VALID_PU_PARTS:
+            return DevelopmentOutcome(
+                accepted=False,
+                message=f"Componente de Unidad de Potencia no válido: '{req.part_name}'.",
+            )
+        if req.part_name in CORE_PU_PARTS and not team.power_unit.is_works_manufacturer:
             return DevelopmentOutcome(
                 accepted=False,
                 message=(
@@ -99,9 +164,19 @@ def execute_development_project(
                     "solo puede desarrollar mapas ERS (ers_mapping), refrigeración (cooling_package) y fiabilidad (reliability)."
                 ),
             )
-        base_cost = _PU_PART_COSTS.get(req.part_name, 1_500_000)
+        base_cost = _PU_PART_COSTS[req.part_name]
+    elif req.target_category == "CAR":
+        if req.part_name not in VALID_CAR_PARTS:
+            return DevelopmentOutcome(
+                accepted=False,
+                message=f"Pieza de monoplaza no válida: '{req.part_name}'.",
+            )
+        base_cost = _CAR_PART_COSTS[req.part_name]
     else:
-        base_cost = _CAR_PART_COSTS.get(req.part_name, 1_400_000)
+        return DevelopmentOutcome(
+            accepted=False,
+            message=f"Categoría de desarrollo no válida: '{req.target_category}'.",
+        )
 
     if req.kind == ProjectKind.MANUFACTURE:
         cost = int(base_cost * 0.42)
@@ -180,45 +255,105 @@ def execute_development_project(
         polish = round(0.35 + (eng.manufacturing_efficiency / 100.0) * 0.45, 2)
         if req.target_category == "CAR":
             part_enum = PartType(req.part_name)
-            new_val = min(100.0, team.car.get_part(part_enum) + polish)
-            team.car.set_part(part_enum, new_val)
+            projected = round(min(100.0, team.car.get_part(part_enum) + polish), 2)
             ver = team.car.spec_versions.get(req.part_name, 1)
         else:
-            team.power_unit.reliability = round(min(100.0, team.power_unit.reliability + polish * 1.4), 2)
-            new_val = float(getattr(team.power_unit, req.part_name, team.power_unit.reliability))
+            projected = round(
+                min(100.0, float(getattr(team.power_unit, req.part_name, team.power_unit.reliability)) + polish),
+                2,
+            )
             ver = 1
+
+        pending = PendingUpgrade(
+            id=f"up-{uuid4().hex[:10]}",
+            target_category=req.target_category,
+            part_name=req.part_name,
+            kind=ProjectKind.MANUFACTURE.value,
+            rating_gain=polish,
+            new_spec_version=ver,
+            gps_remaining=1,
+            summary=f"Fabricación {req.part_name} (+{polish} afinación)",
+        )
+        if immediate:
+            new_val, ver = _apply_upgrade_to_team(team, pending)
+            return DevelopmentOutcome(
+                accepted=True,
+                message=f"Fabricación de lote y control de calidad completado para {req.part_name} (+{polish} afinación).",
+                cost_usd=cost,
+                rating_gain=polish,
+                new_part_rating=new_val,
+                new_spec_version=ver,
+                gps_required=1,
+                pending_delivery=False,
+            )
+        team.pending_upgrades.append(pending)
         return DevelopmentOutcome(
             accepted=True,
-            message=f"Fabricación de lote y control de calidad completado para {req.part_name} (+{polish} afinación).",
+            message=f"Lote de fabricación en marcha para {req.part_name} (+{polish} afinación): llegará al garaje tras 1 GP.",
             cost_usd=cost,
             rating_gain=polish,
-            new_part_rating=round(new_val, 2),
+            new_part_rating=projected,
             new_spec_version=ver,
             gps_required=1,
+            pending_delivery=True,
         )
 
     # DESIGN upgrade
     gain = round(base_gain, 2)
+    queued_designs_same_part = sum(
+        1
+        for u in team.pending_upgrades
+        if u.target_category == req.target_category
+        and u.part_name == req.part_name
+        and u.kind == ProjectKind.DESIGN.value
+    )
     if req.target_category == "CAR":
         part_enum = PartType(req.part_name)
-        new_val = round(min(100.0, team.car.get_part(part_enum) + gain), 2)
-        team.car.set_part(part_enum, new_val)
-        ver = team.car.spec_versions.get(req.part_name, 1) + 1
-        team.car.spec_versions[req.part_name] = ver
+        projected = round(min(100.0, team.car.get_part(part_enum) + gain), 2)
+        ver = team.car.spec_versions.get(req.part_name, 1) + 1 + queued_designs_same_part
     else:
         cur_val = float(getattr(team.power_unit, req.part_name))
-        new_val = round(min(100.0, cur_val + gain), 2)
-        setattr(team.power_unit, req.part_name, new_val)
-        ver = 1
+        projected = round(min(100.0, cur_val + gain), 2)
+        ver = 1 + queued_designs_same_part
 
+    pending = PendingUpgrade(
+        id=f"up-{uuid4().hex[:10]}",
+        target_category=req.target_category,
+        part_name=req.part_name,
+        kind=ProjectKind.DESIGN.value,
+        rating_gain=gain,
+        new_spec_version=ver,
+        gps_remaining=gps_required,
+        summary=f"Diseño {req.part_name} Spec-{ver} (+{gain} pts)",
+    )
+    if immediate:
+        new_val, ver = _apply_upgrade_to_team(team, pending)
+        return DevelopmentOutcome(
+            accepted=True,
+            message=f"Nuevo diseño {req.part_name} Spec-{ver} instalado: +{gain} pts (media actual {new_val}).",
+            cost_usd=cost,
+            atr_spent=req.atr_hours,
+            cfd_spent=req.cfd_runs,
+            rating_gain=gain,
+            new_part_rating=new_val,
+            new_spec_version=ver,
+            gps_required=gps_required,
+            pending_delivery=False,
+        )
+
+    team.pending_upgrades.append(pending)
     return DevelopmentOutcome(
         accepted=True,
-        message=f"Nuevo diseño {req.part_name} Spec-{ver} instalado: +{gain} pts (media actual {new_val}).",
+        message=(
+            f"Diseño {req.part_name} Spec-{ver} en producción (+{gain} pts proyectados): "
+            f"se instalará en el monoplaza en {gps_required} GP(s)."
+        ),
         cost_usd=cost,
         atr_spent=req.atr_hours,
         cfd_spent=req.cfd_runs,
         rating_gain=gain,
-        new_part_rating=new_val,
+        new_part_rating=projected,
         new_spec_version=ver,
         gps_required=gps_required,
+        pending_delivery=True,
     )

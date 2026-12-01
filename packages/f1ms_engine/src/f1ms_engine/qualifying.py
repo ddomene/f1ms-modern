@@ -17,14 +17,14 @@ from f1ms_engine.models import (
 )
 
 
-def _car_circuit_score(team: Team, circuit: Circuit) -> float:
+def _car_circuit_score(team: Team, circuit: Circuit, seat: int | None = None) -> float:
     """Weighted car + power unit score on this specific circuit (0..100 scale)."""
     car = team.car
     pu = team.power_unit
     aero_hi = 0.40 * car.floor + 0.35 * car.rear_wing + 0.25 * car.sidepods
     aero_mid = 0.45 * car.floor + 0.30 * car.front_wing + 0.25 * car.chassis
     aero_low = 0.40 * car.front_wing + 0.35 * car.suspension + 0.25 * car.chassis
-    power_score = pu.effective_power
+    power_score = pu.effective_power_for_seat(seat) if seat in (1, 2) else pu.effective_power
 
     total_w = (
         circuit.high_speed_weight
@@ -52,28 +52,30 @@ def _simulate_hotlap(
     track_evolution_s: float,
     rng: random.Random,
 ) -> tuple[float, float, float, float, Compound]:
-    car_score = _car_circuit_score(team, circuit)
+    car_score = _car_circuit_score(team, circuit, seat=driver.seat)
     driver_score = 0.65 * driver.qua + 0.20 * driver.con + 0.15 * (
         driver.wet if weather != Weather.DRY else driver.pac
     )
-    # 10 rating points ~ 0.62s for car and 0.34s for driver
-    car_delta = (82.0 - car_score) * 0.062
-    drv_delta = (82.0 - driver_score) * 0.034
-    setup_delta = (100.0 - setup_confidence) * 0.009
+    # Scale second deltas proportionally to circuit lap duration so 16-45s ovals stay realistic
+    lap_time_scale = max(0.32, min(1.25, circuit.base_lap_time_s / 85.0))
+    # 10 rating points ~ 0.62s for car and 0.34s for driver on a ~85s road course
+    car_delta = (82.0 - car_score) * 0.062 * lap_time_scale
+    drv_delta = (82.0 - driver_score) * 0.034 * lap_time_scale
+    setup_delta = (100.0 - setup_confidence) * 0.009 * lap_time_scale
 
     if weather == Weather.MONSOON:
-        weather_delta, compound = 8.4, Compound.WET
+        weather_delta, compound = 8.4 * lap_time_scale, Compound.WET
     elif weather == Weather.WET:
-        weather_delta, compound = 5.2, Compound.INTER
+        weather_delta, compound = 5.2 * lap_time_scale, Compound.INTER
     elif weather == Weather.DAMP:
-        weather_delta, compound = 2.6, Compound.INTER
+        weather_delta, compound = 2.6 * lap_time_scale, Compound.INTER
     else:
-        weather_delta, compound = -0.85, Compound.SOFT
+        weather_delta, compound = -0.85 * lap_time_scale, Compound.SOFT
 
     # Consistency governs mistake variance on flying lap
-    sigma = max(0.06, 0.28 - (driver.con / 100.0) * 0.19)
+    sigma = max(0.06, 0.28 - (driver.con / 100.0) * 0.19) * lap_time_scale
     mistake = rng.gauss(0.0, sigma)
-    traffic = rng.uniform(0.0, 0.35) if rng.random() < 0.12 else 0.0
+    traffic = (rng.uniform(0.0, 0.35) if rng.random() < 0.12 else 0.0) * lap_time_scale
 
     lap_time = (
         circuit.base_lap_time_s
@@ -81,7 +83,7 @@ def _simulate_hotlap(
         + drv_delta
         + setup_delta
         + weather_delta
-        - track_evolution_s
+        - track_evolution_s * lap_time_scale
         + mistake
         + traffic
     )
@@ -221,4 +223,12 @@ def simulate_qualifying(
             )
         )
 
-    return QualifyingResult(session_name=session_name, weather=weather, entries=entries)
+    from f1ms_engine.commentary import build_qualifying_commentary
+
+    commentary = build_qualifying_commentary(circuit, entries, weather, seed)
+    return QualifyingResult(
+        session_name=session_name,
+        weather=weather,
+        entries=entries,
+        commentary=commentary,
+    )

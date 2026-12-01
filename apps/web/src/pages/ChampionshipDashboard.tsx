@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Flag, Play, Trophy, Tv, Wrench, ShieldCheck, FastForward } from "lucide-react";
-import { api, UserInfo } from "../api/client";
+import { api, CommentaryDensity, UserInfo } from "../api/client";
 
 interface Props {
   overview: any;
@@ -16,8 +16,20 @@ export const ChampionshipDashboard: React.FC<Props> = ({
   onRefresh,
 }) => {
   const [busyGp, setBusyGp] = useState<string | null>(null);
+  const [commentaryDensity, setCommentaryDensity] = useState<CommentaryDensity>("BALANCED");
+  const [execMode, setExecMode] = useState<"sync" | "async">("sync");
+  const [activeJob, setActiveJob] = useState<{ jobId: string; gpId: string; status: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!overview) {
     return (
@@ -34,26 +46,67 @@ export const ChampionshipDashboard: React.FC<Props> = ({
   const leader = wdc[0];
   const leaderTeam = wcc[0];
 
+  function scheduleJobPoll(jobId: string, gpId: string, modeLabel: string) {
+    pollTimerRef.current = window.setTimeout(async () => {
+      try {
+        const st = await api.getSimulationJob(jobId);
+        const statusStr = String(st.status || "queued");
+        if (statusStr === "complete") {
+          setActiveJob(null);
+          setBusyGp(null);
+          const seal = st.result?.security_seal ? ` Sello Antifraude: ${st.result.security_seal}` : "";
+          setMsg(`¡Gran Premio completado por Worker ARQ (narrativa ${modeLabel})!${seal}`);
+          await onRefresh();
+          return;
+        }
+        if (statusStr === "failed" || statusStr === "not_found") {
+          setActiveJob(null);
+          setBusyGp(null);
+          setErr(`La tarea ARQ ${jobId} finalizó con estado "${statusStr}".`);
+          return;
+        }
+        setActiveJob({ jobId, gpId, status: statusStr });
+        scheduleJobPoll(jobId, gpId, modeLabel);
+      } catch (e: any) {
+        setActiveJob(null);
+        setBusyGp(null);
+        setErr(e?.message || "No se pudo consultar el estado del job ARQ.");
+      }
+    }, 1200);
+  }
+
   async function runAction(gpId: string, action: "practice" | "qualifying" | "race") {
     setBusyGp(gpId);
     setErr(null);
     setMsg(null);
+    let keepBusy = false;
     try {
       if (action === "practice") {
         await api.simulatePractice(gpId);
         setMsg("Entrenamientos Libres (FP1–FP3) simulados. Los 2 Ingenieros de Carrera ya tienen feedback de setup.");
+        await onRefresh();
       } else if (action === "qualifying") {
         await api.simulateQualifying(gpId);
         setMsg("Clasificación Q1 / Q2 / Q3 completada y parrilla oficial generada.");
+        await onRefresh();
+      } else if (execMode === "async") {
+        const modeLabel = commentaryDensity === "EXHAUSTIVE" ? "Exhaustiva" : "Equilibrada";
+        const enq = await api.simulateRaceAsync(gpId, commentaryDensity);
+        const jobId = String(enq.job_id || "");
+        setActiveJob({ jobId, gpId, status: String(enq.status || "queued") });
+        setMsg(`Simulación encolada en Worker ARQ (Job ${jobId}, narrativa ${modeLabel}). Esperando resultado...`);
+        keepBusy = true;
+        scheduleJobPoll(jobId, gpId, modeLabel);
       } else {
-        const res = await api.simulateRace(gpId);
-        setMsg(`¡Gran Premio finalizado! Sello Antifraude: ${res.security_seal}`);
+        const res = await api.simulateRace(gpId, commentaryDensity);
+        const modeLabel = commentaryDensity === "EXHAUSTIVE" ? "Exhaustiva" : "Equilibrada";
+        setMsg(`¡Gran Premio finalizado (narrativa ${modeLabel})! Sello Antifraude: ${res.security_seal}`);
+        await onRefresh();
       }
-      await onRefresh();
     } catch (e: any) {
       setErr(e.message || "Error simulando sesión");
     } finally {
-      setBusyGp(null);
+      if (!keepBusy) setBusyGp(null);
     }
   }
 
@@ -105,8 +158,21 @@ export const ChampionshipDashboard: React.FC<Props> = ({
         </div>
       </div>
 
-      {msg && <div className="alert alert-ok">{msg}</div>}
-      {err && <div className="alert alert-error">{err}</div>}
+      {msg && (
+        <div className="alert alert-ok" role="status" aria-live="polite">
+          {msg}
+          {activeJob && (
+            <span className="badge badge-cyan" style={{ marginLeft: 8 }}>
+              ARQ: {activeJob.status.toUpperCase()}
+            </span>
+          )}
+        </div>
+      )}
+      {err && (
+        <div className="alert alert-error" role="alert" aria-live="assertive">
+          {err}
+        </div>
+      )}
 
       <div className="grid-2">
         {/* WDC */}
@@ -197,10 +263,36 @@ export const ChampionshipDashboard: React.FC<Props> = ({
 
       {/* Calendar */}
       <div className="card">
-        <div className="card-header">
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 10 }}>
           <h3 className="card-title">
             <FastForward size={17} color="#e10600" /> Calendario de Grandes Premios
           </h3>
+          {user?.role === "ADMIN" && (
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                <span>Narrativa:</span>
+                <select
+                  aria-label="Densidad narrativa del GP"
+                  value={commentaryDensity}
+                  onChange={(e) => setCommentaryDensity(e.target.value as CommentaryDensity)}
+                >
+                  <option value="BALANCED">Equilibrada (Directo ágil + Top 10)</option>
+                  <option value="EXHAUSTIVE">Exhaustiva (Toda la parrilla y paradas)</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                <span>Ejecución:</span>
+                <select
+                  aria-label="Modo de ejecución del GP"
+                  value={execMode}
+                  onChange={(e) => setExecMode(e.target.value as "sync" | "async")}
+                >
+                  <option value="sync">Síncrono (Directo)</option>
+                  <option value="async">2.º Plano (Worker ARQ)</option>
+                </select>
+              </label>
+            </div>
+          )}
         </div>
         <table className="f1-table">
           <thead>
@@ -274,13 +366,13 @@ export const ChampionshipDashboard: React.FC<Props> = ({
                     </button>
                     {user?.role === "ADMIN" && gp.status !== "FINISHED" && (
                       <>
-                        {gp.status === "SCHEDULED" && (
+                        {(gp.status === "SCHEDULED" || gp.status === "PRACTICE_DONE") && (
                           <button
                             className="btn btn-sm"
                             disabled={busyGp === gp.id}
                             onClick={() => runAction(gp.id, "practice")}
                           >
-                            Libres
+                            {gp.status === "PRACTICE_DONE" ? "Re-simular Libres" : "Libres"}
                           </button>
                         )}
                         {gp.status !== "QUALY_DONE" && (

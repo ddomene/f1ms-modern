@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { DollarSign, Search, UserPlus } from "lucide-react";
-import { api } from "../api/client";
+import { api, UserInfo } from "../api/client";
 
 interface Props {
   champId: string | null;
   teams: any[];
   selectedTeamId: string | null;
+  user: UserInfo | null;
   onChangeTeam: (id: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -14,6 +15,7 @@ export const ScoutingFinancePage: React.FC<Props> = ({
   champId,
   teams,
   selectedTeamId,
+  user,
   onChangeTeam,
   onRefresh,
 }) => {
@@ -26,14 +28,43 @@ export const ScoutingFinancePage: React.FC<Props> = ({
 
   async function loadAll() {
     if (!champId || !selectedTeamId) return;
-    const [t, p] = await Promise.all([api.getTeam(selectedTeamId), api.listScouting(champId, selectedTeamId)]);
+    setErr(null);
+    const t = await api.getTeam(selectedTeamId);
     setTeam(t);
+    if (!user) {
+      setPool([]);
+      return;
+    }
+    const scoutTeamParam = user.role === "ADMIN" ? selectedTeamId : undefined;
+    const p = await api.listScouting(champId, scoutTeamParam);
     setPool(p);
   }
 
   useEffect(() => {
-    loadAll().catch((e) => setErr(e.message));
-  }, [champId, selectedTeamId]);
+    if (!champId || !selectedTeamId) return;
+    let cancelled = false;
+    setMsg(null);
+    setErr(null);
+    (async () => {
+      try {
+        const t = await api.getTeam(selectedTeamId);
+        if (cancelled) return;
+        setTeam(t);
+        if (!user) {
+          setPool([]);
+          return;
+        }
+        const scoutTeamParam = user.role === "ADMIN" ? selectedTeamId : undefined;
+        const p = await api.listScouting(champId, scoutTeamParam);
+        if (!cancelled) setPool(p);
+      } catch (e: any) {
+        if (!cancelled) setErr(e.message);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [champId, selectedTeamId, user]);
 
   async function handleScout(candId: string) {
     if (!selectedTeamId) return;
@@ -86,7 +117,12 @@ export const ScoutingFinancePage: React.FC<Props> = ({
         <div className="card">
           <div className="card-header">
             <h3 className="card-title"><DollarSign size={16} color="#22c55e" /> Finanzas y Patrocinadores ({team.name})</h3>
-            <span className="mono badge badge-green">Tesorería: ${(team.budget_usd / 1_000_000).toFixed(2)}M</span>
+            <span className="mono badge badge-green">
+              Tesorería:{" "}
+              {team.private_redacted || team.budget_usd == null
+                ? "Confidencial"
+                : `$${(Number(team.budget_usd) / 1_000_000).toFixed(2)}M`}
+            </span>
           </div>
           <div className="grid-3">
             {(team.sponsors || []).map((sp: any, idx: number) => (
@@ -130,6 +166,11 @@ export const ScoutingFinancePage: React.FC<Props> = ({
           </div>
         </div>
 
+        {!user ? (
+          <p style={{ color: "var(--text-muted)", margin: 0 }}>
+            Inicia sesión como Team Principal o Administrador para consultar el mercado de perfilado, ojear candidatos y ejecutar fichajes.
+          </p>
+        ) : (
         <table className="f1-table">
           <thead>
             <tr>
@@ -176,6 +217,7 @@ export const ScoutingFinancePage: React.FC<Props> = ({
             ))}
           </tbody>
         </table>
+        )}
       </div>
     </div>
   );

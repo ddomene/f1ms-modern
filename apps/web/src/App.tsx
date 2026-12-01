@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Cpu,
   Flag,
@@ -10,14 +10,36 @@ import {
   Tv,
   Users,
 } from "lucide-react";
-import { api, ChampionshipSummary, getStoredToken, setStoredToken, UserInfo } from "./api/client";
-import { AdminSuitePage } from "./pages/AdminSuitePage";
+import {
+  api,
+  ChampionshipSummary,
+  clearStoredTokens,
+  getStoredRefreshToken,
+  getStoredToken,
+  setStoredTokens,
+  UserInfo,
+} from "./api/client";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ChampionshipDashboard } from "./pages/ChampionshipDashboard";
-import { FactoryRDPage } from "./pages/FactoryRDPage";
-import { PitWallPage } from "./pages/PitWallPage";
-import { RaceCenterPage } from "./pages/RaceCenterPage";
-import { ScoutingFinancePage } from "./pages/ScoutingFinancePage";
-import { TeamStaffPitPage } from "./pages/TeamStaffPitPage";
+
+const RaceCenterPage = lazy(() =>
+  import("./pages/RaceCenterPage").then((m) => ({ default: m.RaceCenterPage }))
+);
+const PitWallPage = lazy(() =>
+  import("./pages/PitWallPage").then((m) => ({ default: m.PitWallPage }))
+);
+const FactoryRDPage = lazy(() =>
+  import("./pages/FactoryRDPage").then((m) => ({ default: m.FactoryRDPage }))
+);
+const TeamStaffPitPage = lazy(() =>
+  import("./pages/TeamStaffPitPage").then((m) => ({ default: m.TeamStaffPitPage }))
+);
+const ScoutingFinancePage = lazy(() =>
+  import("./pages/ScoutingFinancePage").then((m) => ({ default: m.ScoutingFinancePage }))
+);
+const AdminSuitePage = lazy(() =>
+  import("./pages/AdminSuitePage").then((m) => ({ default: m.AdminSuitePage }))
+);
 
 type TabId =
   | "championship"
@@ -28,7 +50,32 @@ type TabId =
   | "scouting"
   | "admin";
 
+const VALID_TABS = new Set<TabId>([
+  "championship",
+  "race-center",
+  "pit-wall",
+  "factory",
+  "team-staff",
+  "scouting",
+  "admin",
+]);
+
+function readInitialUrlState(): { tab: TabId; champ: string | null; gp: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawTab = params.get("tab") as TabId | null;
+    return {
+      tab: rawTab && VALID_TABS.has(rawTab) ? rawTab : "championship",
+      champ: params.get("champ"),
+      gp: params.get("gp"),
+    };
+  } catch {
+    return { tab: "championship", champ: null, gp: null };
+  }
+}
+
 export default function App() {
+  const initialUrl = useRef(readInitialUrlState());
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [user, setUser] = useState<UserInfo | null>(null);
   const [showLogin, setShowLogin] = useState(false);
@@ -40,13 +87,16 @@ export default function App() {
   const [authErr, setAuthErr] = useState<string | null>(null);
 
   // Domain state
-  const [tab, setTab] = useState<TabId>("championship");
+  const [tab, setTab] = useState<TabId>(initialUrl.current.tab);
   const [championships, setChampionships] = useState<ChampionshipSummary[]>([]);
-  const [selectedChampId, setSelectedChampId] = useState<string | null>(null);
+  const [selectedChampId, setSelectedChampId] = useState<string | null>(initialUrl.current.champ);
   const [overview, setOverview] = useState<any>(null);
   const [teams, setTeams] = useState<any[]>([]);
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
-  const [selectedGpId, setSelectedGpId] = useState<string | null>(null);
+  const [selectedGpId, setSelectedGpId] = useState<string | null>(initialUrl.current.gp);
+
+  const selectedChampRef = useRef<string | null>(initialUrl.current.champ);
+  selectedChampRef.current = selectedChampId;
 
   const loadChampionshipData = useCallback(async (champId: string) => {
     const [ov, tlist] = await Promise.all([api.championshipOverview(champId), api.listTeams(champId)]);
@@ -64,11 +114,11 @@ export default function App() {
       setNeedsSetup(st.needs_setup);
       if (st.needs_setup) return;
 
-      if (getStoredToken()) {
+      if (getStoredToken() || getStoredRefreshToken()) {
         try {
           setUser(await api.me());
         } catch {
-          setStoredToken(null);
+          clearStoredTokens();
           setUser(null);
         }
       }
@@ -76,25 +126,44 @@ export default function App() {
       const champs = await api.listChampionships();
       setChampionships(champs);
       if (champs.length > 0) {
-        const cid = selectedChampId && champs.some((c) => c.id === selectedChampId) ? selectedChampId : champs[0].id;
+        const wanted = selectedChampRef.current;
+        const cid = wanted && champs.some((c) => c.id === wanted) ? wanted : champs[0].id;
         setSelectedChampId(cid);
         await loadChampionshipData(cid);
       }
     } catch {
       setNeedsSetup(false);
     }
-  }, [loadChampionshipData, selectedChampId]);
+  }, [loadChampionshipData]);
 
   useEffect(() => {
     bootstrap();
   }, [bootstrap]);
+
+  // Keep shareable URL search params synchronized without adding browser history noise
+  useEffect(() => {
+    if (needsSetup !== false) return;
+    try {
+      const params = new URLSearchParams();
+      if (tab !== "championship") params.set("tab", tab);
+      if (selectedChampId) params.set("champ", selectedChampId);
+      if (selectedGpId) params.set("gp", selectedGpId);
+      const qs = params.toString();
+      const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
+      if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+        window.history.replaceState(null, "", nextUrl);
+      }
+    } catch {
+      // Ignore history restrictions in sandboxed environments
+    }
+  }, [needsSetup, tab, selectedChampId, selectedGpId]);
 
   async function handleSetupAdmin(e: React.FormEvent) {
     e.preventDefault();
     setAuthErr(null);
     try {
       const res = await api.setupAdmin(authUser, authEmail, authPass);
-      setStoredToken(res.access_token);
+      setStoredTokens(res.access_token, res.refresh_token);
       setUser(res.user);
       setNeedsSetup(false);
       await bootstrap();
@@ -108,7 +177,7 @@ export default function App() {
     setAuthErr(null);
     try {
       const res = await api.login(authUser, authPass);
-      setStoredToken(res.access_token);
+      setStoredTokens(res.access_token, res.refresh_token);
       setUser(res.user);
       setShowLogin(false);
       if (res.user.team_id) setSelectedTeamId(res.user.team_id);
@@ -118,7 +187,11 @@ export default function App() {
   }
 
   function handleLogout() {
-    setStoredToken(null);
+    const rt = getStoredRefreshToken();
+    if (rt) {
+      api.logout(rt).catch(() => {});
+    }
+    clearStoredTokens();
     setUser(null);
   }
 
@@ -145,7 +218,7 @@ export default function App() {
           <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", marginTop: 0 }}>
             Crea la cuenta principal de Administrador (FIA Director). Tras el alta, esta ruta quedará bloqueada con HTTP 404 para siempre.
           </p>
-          {authErr && <div className="alert alert-error">{authErr}</div>}
+          {authErr && <div className="alert alert-error" role="alert">{authErr}</div>}
           <div className="form-field">
             <label>Usuario Administrador</label>
             <input required minLength={3} value={authUser} onChange={(e) => setAuthUser(e.target.value)} placeholder="fia_admin" />
@@ -181,31 +254,59 @@ export default function App() {
         </div>
 
         <div className="nav-group-label">Competición</div>
-        <button className={`nav-btn ${tab === "championship" ? "active" : ""}`} onClick={() => setTab("championship")}>
+        <button
+          className={`nav-btn ${tab === "championship" ? "active" : ""}`}
+          aria-current={tab === "championship" ? "page" : undefined}
+          onClick={() => setTab("championship")}
+        >
           <Flag size={16} /> Mundial (WDC / WCC)
         </button>
-        <button className={`nav-btn ${tab === "race-center" ? "active" : ""}`} onClick={() => setTab("race-center")}>
+        <button
+          className={`nav-btn ${tab === "race-center" ? "active" : ""}`}
+          aria-current={tab === "race-center" ? "page" : undefined}
+          onClick={() => setTab("race-center")}
+        >
           <Tv size={16} /> Race Center 2D
         </button>
 
         <div className="nav-group-label">Gestión de Escudería</div>
-        <button className={`nav-btn ${tab === "pit-wall" ? "active" : ""}`} onClick={() => setTab("pit-wall")}>
+        <button
+          className={`nav-btn ${tab === "pit-wall" ? "active" : ""}`}
+          aria-current={tab === "pit-wall" ? "page" : undefined}
+          onClick={() => setTab("pit-wall")}
+        >
           <Sliders size={16} /> Muro de Boxes (*str.txt)
         </button>
-        <button className={`nav-btn ${tab === "factory" ? "active" : ""}`} onClick={() => setTab("factory")}>
+        <button
+          className={`nav-btn ${tab === "factory" ? "active" : ""}`}
+          aria-current={tab === "factory" ? "page" : undefined}
+          onClick={() => setTab("factory")}
+        >
           <Cpu size={16} /> Fábrica & I+D (UP)
         </button>
-        <button className={`nav-btn ${tab === "team-staff" ? "active" : ""}`} onClick={() => setTab("team-staff")}>
+        <button
+          className={`nav-btn ${tab === "team-staff" ? "active" : ""}`}
+          aria-current={tab === "team-staff" ? "page" : undefined}
+          onClick={() => setTab("team-staff")}
+        >
           <Users size={16} /> Escudería, Staff & Boxes
         </button>
-        <button className={`nav-btn ${tab === "scouting" ? "active" : ""}`} onClick={() => setTab("scouting")}>
+        <button
+          className={`nav-btn ${tab === "scouting" ? "active" : ""}`}
+          aria-current={tab === "scouting" ? "page" : undefined}
+          onClick={() => setTab("scouting")}
+        >
           <Search size={16} /> Perfilado & Finanzas
         </button>
 
         {user?.role === "ADMIN" && (
           <>
             <div className="nav-group-label">Dirección FIA (ADMIN)</div>
-            <button className={`nav-btn ${tab === "admin" ? "active" : ""}`} onClick={() => setTab("admin")}>
+            <button
+              className={`nav-btn ${tab === "admin" ? "active" : ""}`}
+              aria-current={tab === "admin" ? "page" : undefined}
+              onClick={() => setTab("admin")}
+            >
               <Settings size={16} /> Admin · Temporada & Circuitos
             </button>
           </>
@@ -258,7 +359,7 @@ export default function App() {
         {showLogin && !user && (
           <form className="card" style={{ maxWidth: 420 }} onSubmit={handleLogin}>
             <h3 className="card-title" style={{ marginBottom: 10 }}>Acceso al Paddock</h3>
-            {authErr && <div className="alert alert-error">{authErr}</div>}
+            {authErr && <div className="alert alert-error" role="alert">{authErr}</div>}
             <div className="form-field">
               <label>Usuario o Email</label>
               <input required value={authUser} onChange={(e) => setAuthUser(e.target.value)} />
@@ -274,80 +375,92 @@ export default function App() {
           </form>
         )}
 
-        {tab === "championship" && (
-          <ChampionshipDashboard
-            overview={overview}
-            user={user}
-            onSelectGp={(gpId, targetTab) => {
-              setSelectedGpId(gpId);
-              setTab(targetTab);
-            }}
-            onRefresh={async () => {
-              if (selectedChampId) await loadChampionshipData(selectedChampId);
-            }}
-          />
-        )}
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <div className="card" style={{ color: "var(--text-muted)" }}>
+                Cargando módulo de telemetría...
+              </div>
+            }
+          >
+            {tab === "championship" && (
+              <ChampionshipDashboard
+                overview={overview}
+                user={user}
+                onSelectGp={(gpId, targetTab) => {
+                  setSelectedGpId(gpId);
+                  setTab(targetTab);
+                }}
+                onRefresh={async () => {
+                  if (selectedChampId) await loadChampionshipData(selectedChampId);
+                }}
+              />
+            )}
 
-        {tab === "race-center" && (
-          <RaceCenterPage gpId={selectedGpId} calendar={calendar} onChangeGp={setSelectedGpId} />
-        )}
+            {tab === "race-center" && (
+              <RaceCenterPage gpId={selectedGpId} calendar={calendar} onChangeGp={setSelectedGpId} />
+            )}
 
-        {tab === "pit-wall" && (
-          <PitWallPage
-            gpId={selectedGpId}
-            calendar={calendar}
-            teams={teams}
-            selectedTeamId={selectedTeamId}
-            onChangeGp={setSelectedGpId}
-            onChangeTeam={setSelectedTeamId}
-          />
-        )}
+            {tab === "pit-wall" && (
+              <PitWallPage
+                gpId={selectedGpId}
+                calendar={calendar}
+                teams={teams}
+                selectedTeamId={selectedTeamId}
+                onChangeGp={setSelectedGpId}
+                onChangeTeam={setSelectedTeamId}
+              />
+            )}
 
-        {tab === "factory" && (
-          <FactoryRDPage
-            teams={teams}
-            selectedTeamId={selectedTeamId}
-            costCapUsd={costCapUsd}
-            onChangeTeam={setSelectedTeamId}
-            onRefresh={async () => {
-              if (selectedChampId) await loadChampionshipData(selectedChampId);
-            }}
-          />
-        )}
+            {tab === "factory" && (
+              <FactoryRDPage
+                teams={teams}
+                selectedTeamId={selectedTeamId}
+                costCapUsd={costCapUsd}
+                onChangeTeam={setSelectedTeamId}
+                onRefresh={async () => {
+                  if (selectedChampId) await loadChampionshipData(selectedChampId);
+                }}
+              />
+            )}
 
-        {tab === "team-staff" && (
-          <TeamStaffPitPage teams={teams} selectedTeamId={selectedTeamId} onChangeTeam={setSelectedTeamId} />
-        )}
+            {tab === "team-staff" && (
+              <TeamStaffPitPage teams={teams} selectedTeamId={selectedTeamId} onChangeTeam={setSelectedTeamId} />
+            )}
 
-        {tab === "scouting" && (
-          <ScoutingFinancePage
-            champId={selectedChampId}
-            teams={teams}
-            selectedTeamId={selectedTeamId}
-            onChangeTeam={setSelectedTeamId}
-            onRefresh={async () => {
-              if (selectedChampId) await loadChampionshipData(selectedChampId);
-            }}
-          />
-        )}
+            {tab === "scouting" && (
+              <ScoutingFinancePage
+                champId={selectedChampId}
+                teams={teams}
+                selectedTeamId={selectedTeamId}
+                user={user}
+                onChangeTeam={setSelectedTeamId}
+                onRefresh={async () => {
+                  if (selectedChampId) await loadChampionshipData(selectedChampId);
+                }}
+              />
+            )}
 
-        {tab === "admin" && user?.role === "ADMIN" && (
-          <AdminSuitePage
-            champId={selectedChampId}
-            calendar={calendar}
-            teams={teams}
-            onCreatedChampionship={async (newId) => {
-              const champs = await api.listChampionships();
-              setChampionships(champs);
-              setSelectedChampId(newId);
-              await loadChampionshipData(newId);
-              setTab("championship");
-            }}
-            onRefresh={async () => {
-              if (selectedChampId) await loadChampionshipData(selectedChampId);
-            }}
-          />
-        )}
+            {tab === "admin" && user?.role === "ADMIN" && (
+              <AdminSuitePage
+                champId={selectedChampId}
+                championship={overview?.championship || null}
+                calendar={calendar}
+                teams={teams}
+                onCreatedChampionship={async (newId) => {
+                  const champs = await api.listChampionships();
+                  setChampionships(champs);
+                  setSelectedChampId(newId);
+                  await loadChampionshipData(newId);
+                  setTab("championship");
+                }}
+                onRefresh={async () => {
+                  if (selectedChampId) await loadChampionshipData(selectedChampId);
+                }}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       </main>
     </div>
   );

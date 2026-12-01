@@ -19,6 +19,123 @@ const SETUP_PARAMS = [
   { key: "differential_brakes", label: "Diferencial / Frenos" },
 ];
 
+function formatStrategyToTxt(strategy: any): string {
+  if (!strategy) return "";
+  const lines: string[] = [`TEAM ${strategy.team_code || ""}`];
+  const seats = Object.keys(strategy.car_plans || {}).sort();
+  for (const seat of seats) {
+    const p = strategy.car_plans[seat];
+    if (!p) continue;
+    const s = p.setup || {};
+    lines.push(
+      `CAR ${seat} ${p.driver_code || `C${seat}`} | START_TYRE ${p.start_compound || "Medium"} ` +
+        `| PACE ${p.pace || "Standard"} | ERS ${p.ers || "Neutral"} | ENGINE ${p.engine || "Standard"} ` +
+        `| FUEL ${Number(p.fuel_load_kg ?? 105).toFixed(1)} ` +
+        `| SETUP ${s.front_wing_angle ?? 50},${s.rear_wing_angle ?? 50},${s.camber_stability ?? 50},${s.suspension_height ?? 50},${s.differential_brakes ?? 50}`
+    );
+  }
+  const orders = strategy.raw_orders || [];
+  if (orders.length > 0) {
+    lines.push("");
+    lines.push("# Órdenes condicionales AST (Muro de Boxes)");
+    lines.push(...orders);
+  }
+  return lines.join("\n");
+}
+
+function parseRawTxtToStrategy(raw: string, prevStrategy: any): { strategy?: any; error?: string } {
+  const next = {
+    ...(prevStrategy || {}),
+    car_plans: { ...(prevStrategy?.car_plans || {}) },
+    raw_orders: [] as string[],
+  };
+  const validCompounds = new Set(["Soft", "Medium", "Hard", "Inter", "Wet"]);
+  const validPaces = new Set(["Conserve", "Standard", "Push", "Attack"]);
+  const validErs = new Set(["Harvest", "Neutral", "Deploy", "Overtake"]);
+  const validEngines = new Set(["Safe", "Standard", "Push"]);
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.toUpperCase().startsWith("TEAM ")) {
+      next.team_code = line.slice(5).trim().toUpperCase() || next.team_code;
+      continue;
+    }
+    if (line.toUpperCase().startsWith("CAR ")) {
+      const parts = line.split("|").map((p) => p.trim());
+      const head = parts[0].split(/\s+/);
+      const seat = head[1];
+      const drv = head[2];
+      if (!seat || (seat !== "1" && seat !== "2")) {
+        return { error: `Línea CAR inválida en *str.txt: "${line}"` };
+      }
+      const existing = next.car_plans[seat] || {
+        seat: Number(seat),
+        driver_code: drv || `C${seat}`,
+        start_compound: "Medium",
+        pace: "Standard",
+        ers: "Neutral",
+        engine: "Standard",
+        fuel_load_kg: 105,
+        setup: {
+          front_wing_angle: 50,
+          rear_wing_angle: 50,
+          camber_stability: 50,
+          suspension_height: 50,
+          differential_brakes: 50,
+        },
+      };
+      const updated = {
+        ...existing,
+        driver_code: drv || existing.driver_code,
+        setup: { ...(existing.setup || {}) },
+      };
+      for (const seg of parts.slice(1)) {
+        const [kRaw, ...rest] = seg.split(/\s+/);
+        const k = (kRaw || "").toUpperCase();
+        const val = rest.join(" ").trim();
+        if (k === "START_TYRE") {
+          if (!validCompounds.has(val)) return { error: `Compuesto inválido en *str.txt: "${val}"` };
+          updated.start_compound = val;
+        } else if (k === "PACE") {
+          if (!validPaces.has(val)) return { error: `Ritmo PACE inválido en *str.txt: "${val}"` };
+          updated.pace = val;
+        } else if (k === "ERS") {
+          if (!validErs.has(val)) return { error: `Modo ERS inválido en *str.txt: "${val}"` };
+          updated.ers = val;
+        } else if (k === "ENGINE") {
+          if (!validEngines.has(val)) return { error: `Modo ENGINE inválido en *str.txt: "${val}"` };
+          updated.engine = val;
+        } else if (k === "FUEL") {
+          const num = Number(val);
+          if (!Number.isFinite(num)) return { error: `Combustible inválido en *str.txt: "${val}"` };
+          updated.fuel_load_kg = num;
+        } else if (k === "SETUP") {
+          const nums = val.split(",").map((n) => Number(n.trim()));
+          if (nums.length !== 5 || nums.some((n) => !Number.isFinite(n))) {
+            return { error: `SETUP inválido en *str.txt (se esperan 5 números): "${val}"` };
+          }
+          updated.setup = {
+            front_wing_angle: Math.round(nums[0]),
+            rear_wing_angle: Math.round(nums[1]),
+            camber_stability: Math.round(nums[2]),
+            suspension_height: Math.round(nums[3]),
+            differential_brakes: Math.round(nums[4]),
+          };
+        }
+      }
+      next.car_plans[seat] = updated;
+      continue;
+    }
+    if (line.toUpperCase().startsWith("IF ")) {
+      next.raw_orders.push(line);
+      continue;
+    }
+    return { error: `Línea no reconocida en *str.txt al volver a Modo Visual: "${line}"` };
+  }
+  return { strategy: next };
+}
+
 export const PitWallPage: React.FC<Props> = ({
   gpId,
   calendar,
@@ -29,6 +146,7 @@ export const PitWallPage: React.FC<Props> = ({
 }) => {
   const [strategy, setStrategy] = useState<any>(null);
   const [rawText, setRawText] = useState("");
+  const [rawDirty, setRawDirty] = useState(false);
   const [practiceFeedback, setPracticeFeedback] = useState<any[]>([]);
   const [mode, setMode] = useState<"visual" | "raw">("visual");
   const [msg, setMsg] = useState<string | null>(null);
@@ -41,17 +159,25 @@ export const PitWallPage: React.FC<Props> = ({
 
   useEffect(() => {
     if (!gpId || !selectedTeamId) return;
+    let cancelled = false;
     setErr(null);
     setMsg(null);
-    Promise.all([api.getStrategy(gpId, selectedTeamId), api.getGrandPrix(gpId)])
+    Promise.all([api.getStrategy(gpId, selectedTeamId), api.getGrandPrix(gpId, { includeSnapshots: false })])
       .then(([sData, gpData]) => {
+        if (cancelled) return;
         setStrategy(sData.strategy);
         setRawText(sData.raw_text || "");
+        setRawDirty(false);
         const team = teams.find((t) => t.id === selectedTeamId);
         const fb = (gpData.practice || []).filter((p: any) => !team || p.team_code === team.code);
         setPracticeFeedback(fb);
       })
-      .catch((e) => setErr(e.message));
+      .catch((e) => {
+        if (!cancelled) setErr(e.message);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [gpId, selectedTeamId, teams]);
 
   function updateCarField(seat: string, field: string, value: any) {
@@ -101,6 +227,7 @@ export const PitWallPage: React.FC<Props> = ({
       const res = await api.saveStrategy(gpId, selectedTeamId, payload);
       setStrategy(res.strategy);
       setRawText(res.raw_text);
+      setRawDirty(false);
       setMsg("Estrategia *str.txt guardada y validada con secreto pre-sesión.");
     } catch (e: any) {
       setErr(e.message);
@@ -125,7 +252,33 @@ export const PitWallPage: React.FC<Props> = ({
               <option key={t.id} value={t.id}>{t.code} · {t.name}</option>
             ))}
           </select>
-          <button className="btn btn-sm" onClick={() => setMode(mode === "visual" ? "raw" : "visual")}>
+          <button
+            className="btn btn-sm"
+            onClick={() => {
+              if (mode === "visual" && strategy) {
+                setRawText(formatStrategyToTxt(strategy));
+                setRawDirty(false);
+                setMode("raw");
+              } else {
+                if (rawDirty) {
+                  const parsed = parseRawTxtToStrategy(rawText, strategy);
+                  if (parsed.error) {
+                    setErr(
+                      `${parsed.error}. Corrige el texto o guarda directamente en modo *str.txt antes de volver a Modo Visual.`
+                    );
+                    return;
+                  }
+                  if (parsed.strategy) {
+                    setStrategy(parsed.strategy);
+                    setErr(null);
+                    setMsg("Cambios del editor *str.txt sincronizados con el Modo Visual.");
+                  }
+                  setRawDirty(false);
+                }
+                setMode("visual");
+              }
+            }}
+          >
             <Code size={14} /> {mode === "visual" ? "Editor *str.txt" : "Modo Visual"}
           </button>
           <button className="btn btn-sm btn-primary" onClick={saveStrategy}>
@@ -134,8 +287,16 @@ export const PitWallPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {msg && <div className="alert alert-ok">{msg}</div>}
-      {err && <div className="alert alert-error">{err}</div>}
+      {msg && (
+        <div className="alert alert-ok" role="status" aria-live="polite">
+          {msg}
+        </div>
+      )}
+      {err && (
+        <div className="alert alert-error" role="alert" aria-live="assertive">
+          {err}
+        </div>
+      )}
 
       {/* Race Engineer Practice Feedback */}
       {practiceFeedback.length > 0 && (
@@ -221,6 +382,18 @@ export const PitWallPage: React.FC<Props> = ({
                         <option value="Neutral">Neutral</option>
                         <option value="Deploy">Deploy</option>
                         <option value="Overtake">Overtake</option>
+                      </select>
+                    </div>
+                    <div className="form-field">
+                      <label>Modo de Motor (ENGINE)</label>
+                      <select
+                        aria-label={`Modo de Motor Coche #${seat}`}
+                        value={plan.engine || "Standard"}
+                        onChange={(e) => updateCarField(seat, "engine", e.target.value)}
+                      >
+                        <option value="Safe">Safe (Fiabilidad)</option>
+                        <option value="Standard">Standard</option>
+                        <option value="Push">Push (Máx. Potencia)</option>
                       </select>
                     </div>
                     <div className="form-field">
@@ -318,11 +491,15 @@ export const PitWallPage: React.FC<Props> = ({
             <h3 className="card-title">Editor Directo *str.txt</h3>
           </div>
           <textarea
+            aria-label="Editor *str.txt"
             className="mono"
             rows={14}
             style={{ width: "100%" }}
             value={rawText}
-            onChange={(e) => setRawText(e.target.value)}
+            onChange={(e) => {
+              setRawText(e.target.value);
+              setRawDirty(true);
+            }}
           />
         </div>
       )}

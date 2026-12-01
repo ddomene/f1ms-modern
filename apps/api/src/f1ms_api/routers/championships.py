@@ -1,9 +1,10 @@
-"""Championships, real 26-circuit catalog, Jolpica-F1 importer, WDC/WCC standings, and season rollover."""
+"""Championships, real 64-circuit catalog (F1 2000–2026 + FIA Grade 1 + North American Ovals), Jolpica-F1 importer, WDC/WCC standings, and season rollover."""
 
 from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import asdict
 from typing import Any
 
@@ -15,14 +16,23 @@ from f1ms_importers import (
     get_offline_season_preset,
     import_season_from_jolpica,
 )
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from f1ms_api.auth.security import require_admin
 from f1ms_api.config import get_settings
-from f1ms_api.db.orm_models import Championship, GrandPrixRecord, ScoutPoolEntry, TeamRecord, User
+from f1ms_api.db.orm_models import (
+    Championship,
+    GrandPrixRecord,
+    ScoutPoolEntry,
+    SeasonArchive,
+    StrategySubmission,
+    TeamRecord,
+    User,
+)
 from f1ms_api.db.session import get_db
 from f1ms_api.services.gp_service import compute_wdc_wcc_standings
 from f1ms_api.services.team_mapper import (
@@ -39,8 +49,30 @@ class CreateChampionshipRequest(BaseModel):
     name: str = Field(min_length=3, max_length=140)
     season_year: int = Field(default=2025, ge=1950, le=2100)
     era: EraPreset = EraPreset.F1_2024_2026
-    circuit_slugs: list[str] = Field(default_factory=lambda: ["bahrain", "jeddah", "melbourne", "suzuka", "barcelona", "monaco", "silverstone", "spa", "monza", "interlagos"])
-    sprint_slugs: list[str] = Field(default_factory=lambda: ["spa", "interlagos"])
+    circuit_slugs: list[str] = Field(
+        default_factory=lambda: ["bahrain", "jeddah", "melbourne", "suzuka", "barcelona", "monaco", "silverstone", "spa", "monza", "interlagos"],
+        min_length=1,
+        max_length=64,
+    )
+    sprint_slugs: list[str] = Field(default_factory=lambda: ["spa", "interlagos"], max_length=64)
+
+    @field_validator("name")
+    @classmethod
+    def _v_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 3 or len(cleaned) > 140:
+            raise ValueError("El nombre del campeonato debe tener entre 3 y 140 caracteres no vacíos.")
+        return cleaned
+
+    @field_validator("circuit_slugs")
+    @classmethod
+    def _v_circuits(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("Debes incluir al menos un circuito en el campeonato.")
+        unknown = [s for s in v if get_circuit(s) is None]
+        if unknown:
+            raise ValueError(f"Circuito(s) no reconocido(s) en el catálogo: {', '.join(unknown)}.")
+        return [s.lower().strip() for s in v]
 
 
 class ImportSeasonRequest(BaseModel):
@@ -94,7 +126,8 @@ async def _seed_scouting_pool(db: AsyncSession, champ_id: str, seed: int) -> Non
 
 
 @router.get("/api/circuits")
-async def list_circuits() -> list[dict[str, Any]]:
+async def list_circuits(response: Response) -> list[dict[str, Any]]:
+    response.headers["Cache-Control"] = "public, max-age=3600"
     return [
         {
             "id": c.id,
@@ -112,6 +145,10 @@ async def list_circuits() -> list[dict[str, Any]]:
             "drs_zones": c.drs_zones,
             "ideal_setup": c.ideal_setup.as_dict(),
             "svg_points": c.svg_points,
+            "fia_grade": c.fia_grade,
+            "category": c.category,
+            "f1_years": c.f1_years,
+            "sector_landmarks": list(c.sector_landmarks),
         }
         for c in CIRCUITS_CATALOG
     ]
@@ -158,14 +195,21 @@ async def create_championship(
     db.add(champ)
     await db.flush()
 
-    sprint_set = set(payload.sprint_slugs)
-    for rnd, cslug in enumerate(payload.circuit_slugs, start=1):
-        circ = get_circuit(cslug) or CIRCUITS_CATALOG[(rnd - 1) % len(CIRCUITS_CATALOG)]
+    sprint_set = {s.lower().strip() for s in payload.sprint_slugs}
+    resolved_circuits = [get_circuit(cslug) for cslug in payload.circuit_slugs]
+    country_counts = Counter(c.country for c in resolved_circuits if c is not None)
+    for rnd, circ in enumerate(resolved_circuits, start=1):
+        assert circ is not None
+        gp_label = (
+            f"GP de {circ.name}"
+            if country_counts[circ.country] > 1
+            else f"Gran Premio de {circ.country}"
+        )
         db.add(
             GrandPrixRecord(
                 championship_id=champ.id,
                 round_number=rnd,
-                gp_name=f"Gran Premio de {circ.country}",
+                gp_name=gp_label,
                 circuit_slug=circ.slug,
                 is_sprint=circ.slug in sprint_set,
                 seed=payload.season_year * 100 + rnd,
@@ -272,7 +316,21 @@ async def championship_overview(champ_id: str, db: AsyncSession = Depends(get_db
         (await db.execute(select(TeamRecord).where(TeamRecord.championship_id == champ.id).order_by(TeamRecord.code))).scalars().all()
     )
     gps = list(
-        (await db.execute(select(GrandPrixRecord).where(GrandPrixRecord.championship_id == champ.id).order_by(GrandPrixRecord.round_number))).scalars().all()
+        (
+            await db.execute(
+                select(GrandPrixRecord)
+                .options(
+                    defer(GrandPrixRecord.snapshots_json),
+                    defer(GrandPrixRecord.txt_report),
+                    defer(GrandPrixRecord.events_json),
+                    defer(GrandPrixRecord.pit_stops_json),
+                    defer(GrandPrixRecord.chronicle_json),
+                    defer(GrandPrixRecord.practice_json),
+                )
+                .where(GrandPrixRecord.championship_id == champ.id)
+                .order_by(GrandPrixRecord.round_number)
+            )
+        ).scalars().all()
     )
 
     wdc, wcc = compute_wdc_wcc_standings(team_recs, gps)
@@ -333,7 +391,7 @@ async def update_rules(
         raise HTTPException(status_code=404, detail="Campeonato no encontrado.")
 
     rules = championship_rules_from_record(champ)
-    if payload.era is not None:
+    if payload.era is not None and payload.era.value != champ.era:
         rules = ChampionshipRules.for_era(payload.era)
         champ.era = payload.era.value
 
@@ -356,6 +414,39 @@ async def update_rules(
     return {"id": champ.id, "era": champ.era, "rules": asdict(rules)}
 
 
+@router.get("/api/championships/{champ_id}/history")
+async def get_championship_history(champ_id: str, db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    champ = (await db.execute(select(Championship).where(Championship.id == champ_id))).scalar_one_or_none()
+    if champ is None:
+        raise HTTPException(status_code=404, detail="Campeonato no encontrado.")
+    archives = list(
+        (
+            await db.execute(
+                select(SeasonArchive)
+                .where(SeasonArchive.championship_id == champ.id)
+                .order_by(SeasonArchive.season_year.desc(), SeasonArchive.archived_at.desc())
+            )
+        ).scalars().all()
+    )
+    return [
+        {
+            "id": a.id,
+            "season_year": a.season_year,
+            "era": a.era,
+            "completed_rounds": a.completed_rounds,
+            "total_rounds": a.total_rounds,
+            "champion_driver_code": a.champion_driver_code,
+            "champion_driver_name": a.champion_driver_name,
+            "champion_team_code": a.champion_team_code,
+            "champion_team_name": a.champion_team_name,
+            "wdc": json.loads(a.wdc_json or "[]"),
+            "wcc": json.loads(a.wcc_json or "[]"),
+            "archived_at": a.archived_at.isoformat(),
+        }
+        for a in archives
+    ]
+
+
 @router.post("/api/championships/{champ_id}/rollover")
 async def execute_season_rollover(
     champ_id: str,
@@ -371,24 +462,76 @@ async def execute_season_rollover(
         (await db.execute(select(TeamRecord).where(TeamRecord.championship_id == champ.id))).scalars().all()
     )
     gps = list(
-        (await db.execute(select(GrandPrixRecord).where(GrandPrixRecord.championship_id == champ.id))).scalars().all()
+        (
+            await db.execute(
+                select(GrandPrixRecord)
+                .options(
+                    defer(GrandPrixRecord.snapshots_json),
+                    defer(GrandPrixRecord.txt_report),
+                    defer(GrandPrixRecord.events_json),
+                    defer(GrandPrixRecord.pit_stops_json),
+                    defer(GrandPrixRecord.chronicle_json),
+                    defer(GrandPrixRecord.practice_json),
+                )
+                .where(GrandPrixRecord.championship_id == champ.id)
+            )
+        ).scalars().all()
     )
-    _, wcc = compute_wdc_wcc_standings(team_recs, gps)
+    if any(g.status == "SIMULATING" for g in gps):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se puede ejecutar el salto de temporada mientras haya un Gran Premio en simulación.",
+        )
+    wdc, wcc = compute_wdc_wcc_standings(team_recs, gps)
     wcc_order = [row["team_code"] for row in wcc]
 
     rules = championship_rules_from_record(champ)
     teams = [record_to_team(r) for r in team_recs]
     report = rollover_season(teams, wcc_order, payload.regulation_change_severity, rules)
 
+    # Archive finished season snapshot before wiping GPs for the next year
+    completed_rounds = sum(1 for g in gps if g.status == "FINISHED")
+    top_drv = wdc[0] if wdc else None
+    top_team = wcc[0] if wcc else None
+    archive = SeasonArchive(
+        championship_id=champ.id,
+        season_year=champ.season_year,
+        era=champ.era,
+        completed_rounds=completed_rounds,
+        total_rounds=len(gps),
+        champion_driver_code=top_drv["driver_code"] if top_drv else None,
+        champion_driver_name=top_drv["driver_name"] if top_drv else None,
+        champion_team_code=top_team["team_code"] if top_team else None,
+        champion_team_name=top_team["team_name"] if top_team else None,
+        wdc_json=json.dumps(wdc, ensure_ascii=False),
+        wcc_json=json.dumps(wcc, ensure_ascii=False),
+        rollover_report_json=json.dumps(report, ensure_ascii=False),
+    )
+    db.add(archive)
+
     rec_by_code = {r.code: r for r in team_recs}
     for team in teams:
-        apply_team_to_record(team, rec_by_code[team.code])
+        rec = rec_by_code[team.code]
+        rec.pending_grid_penalties_json = "{}"
+        apply_team_to_record(team, rec)
+
+    # Clear previous season's submitted strategies and un-hired scouting pool entries
+    gp_ids = [g.id for g in gps]
+    if gp_ids:
+        await db.execute(delete(StrategySubmission).where(StrategySubmission.grand_prix_id.in_(gp_ids)))
+    await db.execute(
+        delete(ScoutPoolEntry).where(
+            ScoutPoolEntry.championship_id == champ.id,
+            ScoutPoolEntry.hired_by_team_id.is_(None),
+        )
+    )
 
     champ.season_year += 1
     # Reset GPs for the new season
     for gp in gps:
         gp.status = "SCHEDULED"
         gp.seed = champ.season_year * 100 + gp.round_number
+        gp.weather_summary = None
         gp.practice_json = None
         gp.qualifying_json = None
         gp.sprint_json = None
@@ -398,6 +541,9 @@ async def execute_season_rollover(
         gp.pit_stops_json = None
         gp.chronicle_json = None
         gp.txt_report = None
+        gp.fastest_lap_driver = None
+        gp.fastest_lap_time_s = None
+        gp.driver_of_the_day = None
         gp.security_seal = None
         gp.prev_chain_hash = None
         gp.pre_gp_hash = None
@@ -406,4 +552,8 @@ async def execute_season_rollover(
 
     await _seed_scouting_pool(db, champ.id, champ.season_year)
     await db.commit()
-    return {"new_season_year": champ.season_year, "rollover_report": report}
+    return {
+        "new_season_year": champ.season_year,
+        "archived_season_id": archive.id,
+        "rollover_report": report,
+    }

@@ -1,7 +1,22 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Download, Play, Pause, ShieldCheck, Tv, FileText } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Download, Play, Pause, ShieldCheck, Tv, FileText, Wrench, Zap } from "lucide-react";
 import { api, buildReplayWsUrl } from "../api/client";
 import { CircuitMap2D } from "../components/CircuitMap2D";
+import { PositionChartSVG } from "../components/PositionChartSVG";
+
+type EventFilter = "ALL" | "BATTLES" | "PITS" | "INCIDENTS" | "TELEMETRY";
+
+const EVENT_FILTER_DEFS: { id: EventFilter; label: string; types: Set<string> | null }[] = [
+  { id: "ALL", label: "Todos", types: null },
+  { id: "BATTLES", label: "Adelantamientos", types: new Set(["OVERTAKE", "DEFENSE"]) },
+  { id: "PITS", label: "Boxes", types: new Set(["PIT"]) },
+  {
+    id: "INCIDENTS",
+    label: "Incidentes / SC",
+    types: new Set(["DNF", "SC", "VSC", "RED_FLAG", "RESTART", "WEATHER", "PENALTY"]),
+  },
+  { id: "TELEMETRY", label: "Telemetría / VR", types: new Set(["FASTEST_LAP", "MILESTONE", "AST_ORDER"]) },
+];
 
 interface Props {
   gpId: string | null;
@@ -31,24 +46,35 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
   const [speed, setSpeed] = useState("2");
   const [liveSnapshot, setLiveSnapshot] = useState<any>(null);
   const [liveEvents, setLiveEvents] = useState<any[]>([]);
+  const [eventFilter, setEventFilter] = useState<EventFilter>("ALL");
   const [auditResult, setAuditResult] = useState<any>(null);
   const [txtVerifyInput, setTxtVerifyInput] = useState("");
   const [txtVerifyResult, setTxtVerifyResult] = useState<any>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     if (!gpId) return;
+    let cancelled = false;
+    setLoadErr(null);
     setAuditResult(null);
     setTxtVerifyResult(null);
     setLiveSnapshot(null);
     setWsRunning(false);
     wsRef.current?.close();
-    api.getGrandPrix(gpId).then((data) => {
-      setGp(data);
-      const snaps = data.lap_snapshots || [];
-      setLapIdx(snaps.length > 0 ? snaps.length - 1 : 0);
-    });
+    api
+      .getGrandPrix(gpId)
+      .then((data) => {
+        if (cancelled) return;
+        setGp(data);
+        const snaps = data.lap_snapshots || [];
+        setLapIdx(snaps.length > 0 ? snaps.length - 1 : 0);
+      })
+      .catch((ex: any) => {
+        if (!cancelled) setLoadErr(ex?.message || "No se pudo cargar el Gran Premio.");
+      });
     return () => {
+      cancelled = true;
       wsRef.current?.close();
     };
   }, [gpId]);
@@ -61,14 +87,18 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
     const ws = new WebSocket(buildReplayWsUrl(gpId, speed));
     wsRef.current = ws;
     ws.onmessage = (evt) => {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === "lap") {
-        setLiveSnapshot(msg.snapshot);
-        setLapIdx(Math.max(0, (msg.snapshot.lap || 1) - 1));
-        if (msg.events?.length) {
-          setLiveEvents((prev) => [...msg.events, ...prev].slice(0, 30));
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "lap") {
+          setLiveSnapshot(msg.snapshot);
+          setLapIdx(Math.max(0, (msg.snapshot.lap || 1) - 1));
+          if (msg.events?.length) {
+            setLiveEvents((prev) => [...msg.events, ...prev].slice(0, 30));
+          }
+        } else if (msg.type === "complete" || msg.type === "error") {
+          setWsRunning(false);
         }
-      } else if (msg.type === "complete" || msg.type === "error") {
+      } catch {
         setWsRunning(false);
       }
     };
@@ -104,10 +134,27 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
     setTxtVerifyResult(res);
   }
 
+  const rawFeedEvents = useMemo(() => {
+    if (liveEvents.length > 0) return liveEvents;
+    return (gp?.events || []).slice().reverse();
+  }, [liveEvents, gp]);
+
+  const filteredEvents = useMemo(() => {
+    const def = EVENT_FILTER_DEFS.find((f) => f.id === eventFilter);
+    const list = !def || !def.types ? rawFeedEvents : rawFeedEvents.filter((ev: any) => def.types!.has(ev.event_type));
+    return list.slice(0, eventFilter === "ALL" ? 20 : 40);
+  }, [rawFeedEvents, eventFilter]);
+
   if (!gp) {
     return (
       <div className="card">
-        <p style={{ color: "var(--text-muted)" }}>Selecciona un Gran Premio del calendario para abrir el Race Center.</p>
+        {loadErr ? (
+          <div className="alert alert-error">{loadErr}</div>
+        ) : (
+          <p style={{ color: "var(--text-muted)" }}>
+            Selecciona un Gran Premio del calendario para abrir el Race Center.
+          </p>
+        )}
       </div>
     );
   }
@@ -153,7 +200,7 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
       </div>
 
       {auditResult && (
-        <div className={`alert ${auditResult.verified ? "alert-ok" : "alert-error"}`}>
+        <div className={`alert ${auditResult.verified ? "alert-ok" : "alert-error"}`} role="status" aria-live="polite">
           <strong>
             {auditResult.verified ? "CERTIFICADO VERIFICADO — SIMULACIÓN ÚNICA" : "ALERTA DE INTEGRIDAD"}
           </strong>{" "}
@@ -204,6 +251,7 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
                 weather={activeSnap?.weather || "DRY"}
                 lap={activeSnap?.lap || totalLaps}
                 totalLaps={totalLaps}
+                sectorLandmarks={gp.circuit.sector_landmarks}
               />
 
               {snaps.length > 0 && (
@@ -225,22 +273,51 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
                 </div>
               )}
 
+              {/* Event Feed Category Filter Pills */}
+              <div className="filter-pills" style={{ marginTop: 12 }} role="group" aria-label="Filtrar eventos de carrera">
+                {EVENT_FILTER_DEFS.map((f) => {
+                  const count = !f.types
+                    ? rawFeedEvents.length
+                    : rawFeedEvents.filter((ev: any) => f.types!.has(ev.event_type)).length;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`filter-pill ${eventFilter === f.id ? "active" : ""}`}
+                      onClick={() => setEventFilter(f.id)}
+                    >
+                      <span>{f.label}</span>
+                      <span className="mono" style={{ opacity: 0.8 }}>
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
               {/* Live / Recent Race Events Ticker */}
-              <div style={{ marginTop: 12, maxHeight: 190, overflowY: "auto", fontSize: "0.8rem" }}>
-                {(liveEvents.length ? liveEvents : (gp.events || []).slice(-12).reverse()).map((ev: any, i: number) => (
-                  <div
-                    key={i}
-                    style={{
-                      padding: "5px 8px",
-                      borderBottom: "1px solid var(--border)",
-                      display: "flex",
-                      gap: 8,
-                    }}
-                  >
-                    <span className="mono badge">{`V${ev.lap}`}</span>
-                    <span>{ev.message}</span>
+              <div style={{ marginTop: 8, maxHeight: 210, overflowY: "auto", fontSize: "0.8rem" }}>
+                {filteredEvents.length === 0 ? (
+                  <div style={{ padding: "10px 8px", color: "var(--text-muted)" }}>
+                    Sin eventos registrados en esta categoría.
                   </div>
-                ))}
+                ) : (
+                  filteredEvents.map((ev: any, i: number) => (
+                    <div
+                      key={`${ev.lap}-${ev.event_type}-${i}`}
+                      style={{
+                        padding: "5px 8px",
+                        borderBottom: "1px solid var(--border)",
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "flex-start",
+                      }}
+                    >
+                      <span className="mono badge">{`V${ev.lap}`}</span>
+                      <span>{ev.message}</span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
 
@@ -300,6 +377,9 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
             </div>
           </div>
 
+          {/* Lap-by-Lap Position Evolution Chart */}
+          <PositionChartSVG snapshots={snaps} classification={gp.race_classification || []} />
+
           {/* Stints Graphic & Official Classification */}
           <div className="card">
             <div className="card-header">
@@ -338,6 +418,10 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
                           ? `DNF (${r.dnf_reason || "Out"})`
                           : r.position === 1
                           ? fmtTime(r.total_time_s)
+                          : r.laps_down && r.laps_down > 0
+                          ? r.laps_down === 1
+                            ? "+1 Vuelta"
+                            : `+${r.laps_down} Vueltas`
                           : `+${r.gap_to_leader_s.toFixed(3)}s`}
                       </td>
                       <td className="mono" style={{ color: r.fastest_lap ? "var(--purple)" : undefined }}>
@@ -372,6 +456,112 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
               </table>
             </div>
           </div>
+
+          {/* Sprint Classification (shown on Sprint weekends) */}
+          {gp.sprint && gp.sprint.length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <h3 className="card-title">
+                  <Zap size={17} color="#a855f7" /> Clasificación Carrera Sprint
+                </h3>
+                <span className="badge badge-purple">FIN DE SEMANA SPRINT</span>
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table className="f1-table">
+                  <thead>
+                    <tr>
+                      <th>Pos</th>
+                      <th>Grid</th>
+                      <th>Piloto</th>
+                      <th>Tiempo / Gap</th>
+                      <th>Pts Sprint</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {gp.sprint.map((sr: any) => (
+                      <tr key={sr.driver_code}>
+                        <td className="mono"><strong>P{sr.position}</strong></td>
+                        <td className="mono">P{sr.grid_position}</td>
+                        <td>
+                          <span className="team-bar" style={{ background: sr.team_color }} />
+                          <strong>{sr.driver_name}</strong> ({sr.team_code})
+                        </td>
+                        <td className="mono">
+                          {sr.status !== "FINISHED"
+                            ? `DNF (${sr.dnf_reason || "Out"})`
+                            : sr.position === 1
+                            ? fmtTime(sr.total_time_s)
+                            : `+${Number(sr.gap_to_leader_s || 0).toFixed(3)}s`}
+                        </td>
+                        <td className="mono"><strong>{sr.points}</strong></td>
+                        <td>
+                          <span className={`badge ${sr.status === "FINISHED" ? "badge-green" : "badge-red"}`}>
+                            {sr.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Pit Stops Telemetry Table */}
+          {gp.pit_stops && gp.pit_stops.length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <h3 className="card-title">
+                  <Wrench size={17} color="#f59e0b" /> Telemetría Detallada de Paradas en Boxes ({gp.pit_stops.length})
+                </h3>
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table className="f1-table">
+                  <thead>
+                    <tr>
+                      <th>Vuelta</th>
+                      <th>Piloto</th>
+                      <th>Escudería</th>
+                      <th>Cambio de Goma</th>
+                      <th>Estacionaria</th>
+                      <th>Pérdida Pit Lane</th>
+                      <th>Repostaje</th>
+                      <th>Incidencia</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {gp.pit_stops.map((ps: any, idx: number) => (
+                      <tr key={`${ps.lap}-${ps.driver_code}-${idx}`}>
+                        <td className="mono"><strong>V{ps.lap}</strong></td>
+                        <td className="mono"><strong>{ps.driver_code}</strong></td>
+                        <td className="mono">{ps.team_code}</td>
+                        <td>
+                          <span className={`tyre-pill tyre-${ps.from_compound}`}>{ps.from_compound[0]}</span>
+                          <span style={{ margin: "0 6px", color: "var(--text-muted)" }}>→</span>
+                          <span className={`tyre-pill tyre-${ps.to_compound}`}>{ps.to_compound[0]}</span>
+                        </td>
+                        <td className="mono" style={{ color: ps.error_occurred ? "#f87171" : "var(--cyan)" }}>
+                          {Number(ps.stationary_time_s).toFixed(2)}s
+                        </td>
+                        <td className="mono">{Number(ps.total_loss_s).toFixed(2)}s</td>
+                        <td className="mono">
+                          {ps.fuel_added_kg > 0 ? `+${Number(ps.fuel_added_kg).toFixed(1)} kg` : "—"}
+                        </td>
+                        <td style={{ fontSize: "0.78rem" }}>
+                          {ps.error_occurred ? (
+                            <span className="badge badge-red">{ps.error_reason || "Error en boxes"}</span>
+                          ) : (
+                            <span className="badge badge-green">Limpia</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Editorial Chronicle */}
           {gp.chronicle && (
@@ -436,6 +626,28 @@ export const RaceCenterPage: React.FC<Props> = ({ gpId, calendar, onChangeGp }) 
           <div className="card-header">
             <h3 className="card-title">Clasificación (Q1 / Q2 / Q3) — Clima: {gp.qualifying.weather}</h3>
           </div>
+          {(gp.qualifying.commentary || []).length > 0 && (
+            <div style={{ display: "grid", gap: 6, marginBottom: 14 }}>
+              {gp.qualifying.commentary.map((line: string, idx: number) => (
+                <div
+                  key={idx}
+                  style={{
+                    fontSize: "0.82rem",
+                    padding: "6px 10px",
+                    background: "var(--bg-elevated)",
+                    borderLeft: line.includes("PÚRPURA")
+                      ? "3px solid var(--purple)"
+                      : line.includes("POLE")
+                      ? "3px solid var(--f1-red)"
+                      : "3px solid var(--cyan)",
+                    borderRadius: 6,
+                  }}
+                >
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
           <table className="f1-table">
             <thead>
               <tr>

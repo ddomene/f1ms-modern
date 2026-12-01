@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from typing import Any
 
 from f1ms_engine.models import (
     Compound,
+    EngineMode,
     ParameterFeedback,
     PracticeDriverReport,
     QualifyingEntry,
@@ -18,13 +20,15 @@ from f1ms_engine.models import (
 )
 from f1ms_engine.operations import apply_post_gp_wear_and_recovery, settle_gp_sponsors
 from f1ms_engine.qualifying import simulate_qualifying
+from f1ms_engine.r_and_d import deliver_pending_upgrades
 from f1ms_engine.setup import evaluate_practice_setup
 from f1ms_engine.simulator import simulate_grand_prix
 from f1ms_engine.validation import generate_default_strategy_sheet
 from f1ms_importers.circuits_catalog import CIRCUITS_CATALOG, get_circuit
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from f1ms_api.db.orm_models import Championship, GrandPrixRecord, StrategySubmission, TeamRecord
 from f1ms_api.services.team_mapper import (
@@ -65,34 +69,54 @@ async def _load_gp_context(
         teams.append(team)
         sub = sub_by_team.get(rec.id)
         if sub:
-            sheet = strategy_from_dict(json.loads(sub.strategy_json or "{}"), fallback_code=team.code)
+            sheet = strategy_from_dict(
+                json.loads(sub.strategy_json or "{}"),
+                fallback_code=team.code,
+                allow_grid_penalties=False,
+            )
         else:
             sheet = generate_default_strategy_sheet(team, circuit, rules)
-        # Merge pending PU grid penalties stored on team record
+        # Grid penalties are strictly server-authoritative (from pending PU penalties on TeamRecord)
+        sheet.grid_penalties = {}
         pending_pens = json.loads(rec.pending_grid_penalties_json or "{}")
         for seat_str, pen_val in pending_pens.items():
             seat_i = int(seat_str)
-            sheet.grid_penalties[seat_i] = sheet.grid_penalties.get(seat_i, 0) + int(pen_val)
+            pen_i = max(0, int(pen_val))
+            if pen_i > 0:
+                sheet.grid_penalties[seat_i] = sheet.grid_penalties.get(seat_i, 0) + pen_i
         strategies[team.code] = sheet
 
     return gp, champ, team_recs, teams, strategies
 
 
-async def simulate_gp_practice(db: AsyncSession, gp_id: str) -> list[dict[str, Any]]:
-    gp, champ, _, teams, strategies = await _load_gp_context(db, gp_id)
-    if gp.status == "FINISHED":
-        raise HTTPException(status_code=409, detail="El Gran Premio ya ha finalizado.")
-    circuit = get_circuit(gp.circuit_slug) or CIRCUITS_CATALOG[0]
-    rules = championship_rules_from_record(champ)
-
+def _evaluate_all_practice_reports(
+    teams: list[Team],
+    strategies: dict[str, TeamStrategySheet],
+    circuit: Any,
+    rules: Any,
+    seed: int,
+) -> list[PracticeDriverReport]:
     reports: list[PracticeDriverReport] = []
     for team in teams:
         sheet = strategies[team.code]
         for drv in team.race_drivers():
             plan = sheet.car_plans.get(drv.seat) or generate_default_strategy_sheet(team, circuit, rules).car_plans[drv.seat]
             eng = team.engineer_for_seat(drv.seat)
-            reports.append(evaluate_practice_setup(team, drv, eng, circuit, plan.setup, gp.seed))
+            reports.append(evaluate_practice_setup(team, drv, eng, circuit, plan.setup, seed))
+    return reports
 
+
+async def simulate_gp_practice(db: AsyncSession, gp_id: str) -> list[dict[str, Any]]:
+    gp, champ, _, teams, strategies = await _load_gp_context(db, gp_id)
+    if gp.status in ("QUALY_DONE", "SIMULATING", "FINISHED"):
+        raise HTTPException(
+            status_code=409,
+            detail="Los Entrenamientos Libres están cerrados (Parque Cerrado activo, simulación en curso o GP finalizado).",
+        )
+    circuit = get_circuit(gp.circuit_slug) or CIRCUITS_CATALOG[0]
+    rules = championship_rules_from_record(champ)
+
+    reports = await asyncio.to_thread(_evaluate_all_practice_reports, teams, strategies, circuit, rules, gp.seed)
     payload = [asdict(r) for r in reports]
     gp.practice_json = json.dumps(payload, ensure_ascii=False)
     if gp.status == "SCHEDULED":
@@ -103,22 +127,25 @@ async def simulate_gp_practice(db: AsyncSession, gp_id: str) -> list[dict[str, A
 
 async def simulate_gp_qualifying(db: AsyncSession, gp_id: str) -> dict[str, Any]:
     gp, champ, _, teams, strategies = await _load_gp_context(db, gp_id)
-    if gp.status == "FINISHED":
-        raise HTTPException(status_code=409, detail="El Gran Premio ya ha finalizado.")
+    if gp.status in ("QUALY_DONE", "SIMULATING", "FINISHED"):
+        raise HTTPException(
+            status_code=409,
+            detail="La Clasificación ya se disputó (Parque Cerrado activo), la carrera está en simulación o el GP ha finalizado.",
+        )
     circuit = get_circuit(gp.circuit_slug) or CIRCUITS_CATALOG[0]
     rules = championship_rules_from_record(champ)
 
-    if not gp.practice_json:
-        await simulate_gp_practice(db, gp_id)
-        await db.refresh(gp)
+    # Re-evaluate setup confidence against the latest pre-Qualifying strategy sheets so post-FP adjustments take effect.
+    reports = await asyncio.to_thread(_evaluate_all_practice_reports, teams, strategies, circuit, rules, gp.seed)
+    gp.practice_json = json.dumps([asdict(r) for r in reports], ensure_ascii=False)
 
-    practice_raw = json.loads(gp.practice_json or "[]")
-    confidences = {r["driver_code"]: float(r["setup_confidence"]) for r in practice_raw}
-    qualy = simulate_qualifying(teams, circuit, rules, confidences, strategies, gp.seed)
+    confidences = {r.driver_code: float(r.setup_confidence) for r in reports}
+    qualy = await asyncio.to_thread(simulate_qualifying, teams, circuit, rules, confidences, strategies, gp.seed)
     payload = {
         "session_name": qualy.session_name,
         "weather": qualy.weather.value,
         "entries": [{**asdict(e), "compound": e.compound.value} for e in qualy.entries],
+        "commentary": qualy.commentary,
     }
     gp.qualifying_json = json.dumps(payload, ensure_ascii=False)
     gp.status = "QUALY_DONE"
@@ -126,31 +153,75 @@ async def simulate_gp_qualifying(db: AsyncSession, gp_id: str) -> dict[str, Any]
     return payload
 
 
-async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
+async def simulate_gp_race(
+    db: AsyncSession,
+    gp_id: str,
+    commentary_density: str = "BALANCED",
+) -> GrandPrixRecord:
     gp, champ, team_recs, teams, strategies = await _load_gp_context(db, gp_id)
-    if gp.status == "FINISHED":
-        gp.blocked_resim_attempts += 1
-        await db.commit()
+    prev_status = gp.status
+
+    # Atomic conditional status transition prevents concurrent TOCTOU double-simulation (HTTP + ARQ)
+    claim = await db.execute(
+        update(GrandPrixRecord)
+        .where(
+            GrandPrixRecord.id == gp_id,
+            GrandPrixRecord.status.notin_(["FINISHED", "SIMULATING"]),
+        )
+        .values(status="SIMULATING")
+    )
+    if (claim.rowcount or 0) == 0:
+        await db.refresh(gp)
+        if gp.status == "FINISHED":
+            gp.blocked_resim_attempts += 1
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Bloqueo antifraude: este Gran Premio ya fue simulado y sellado con HMAC-SHA256. "
+                    f"Intentos bloqueados registrados: {gp.blocked_resim_attempts}."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Bloqueo antifraude: este Gran Premio ya fue simulado y sellado con HMAC-SHA256. "
-                f"Intentos bloqueados registrados: {gp.blocked_resim_attempts}."
-            ),
+            detail="Simulación ya en curso para este Gran Premio. Espera a que finalice.",
         )
+    await db.commit()
+    await db.refresh(gp)
+
+    try:
+        return await _run_locked_gp_race(
+            db, gp, champ, team_recs, teams, strategies, commentary_density=commentary_density
+        )
+    except Exception:
+        # Restore previous status if an unexpected failure occurs before finishing
+        await db.rollback()
+        await db.execute(
+            update(GrandPrixRecord)
+            .where(GrandPrixRecord.id == gp_id, GrandPrixRecord.status == "SIMULATING")
+            .values(status=prev_status)
+        )
+        await db.commit()
+        raise
+
+
+async def _run_locked_gp_race(
+    db: AsyncSession,
+    gp: GrandPrixRecord,
+    champ: Championship,
+    team_recs: list[TeamRecord],
+    teams: list[Team],
+    strategies: dict[str, TeamStrategySheet],
+    commentary_density: str = "BALANCED",
+) -> GrandPrixRecord:
 
     circuit = get_circuit(gp.circuit_slug) or CIRCUITS_CATALOG[0]
     rules = championship_rules_from_record(champ)
 
-    # Rebuild existing practice / qualifying if already simulated step-by-step
-    practice_objs: list[PracticeDriverReport] | None = None
-    if gp.practice_json:
-        practice_objs = []
-        for item in json.loads(gp.practice_json):
-            params = [ParameterFeedback(**p) for p in item["parameters"]]
-            practice_objs.append(PracticeDriverReport(**{**item, "parameters": params}))
-
+    # If Qualifying already ran (Parc Ferme locked), reuse Qualifying & its practice confidences.
+    # Otherwise, re-evaluate latest setups so post-practice adjustments always apply when simulating the full GP.
     qualy_obj: QualifyingResult | None = None
+    practice_objs: list[PracticeDriverReport] | None = None
     if gp.qualifying_json:
         qraw = json.loads(gp.qualifying_json)
         qualy_obj = QualifyingResult(
@@ -160,13 +231,36 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
                 QualifyingEntry(**{**e, "compound": Compound(e["compound"])})
                 for e in qraw["entries"]
             ],
+            commentary=list(qraw.get("commentary") or []),
         )
+        if gp.practice_json:
+            practice_objs = []
+            for item in json.loads(gp.practice_json):
+                params = [ParameterFeedback(**p) for p in item["parameters"]]
+                practice_objs.append(PracticeDriverReport(**{**item, "parameters": params}))
+    else:
+        practice_objs = _evaluate_all_practice_reports(teams, strategies, circuit, rules, gp.seed)
 
-    # Previous chain hash from last finished GP in this championship
+    # Previous chain hash from preceding finished GP in chronological round order
     prev_gp = (
         await db.execute(
             select(GrandPrixRecord)
-            .where(GrandPrixRecord.championship_id == champ.id, GrandPrixRecord.status == "FINISHED")
+            .options(
+                defer(GrandPrixRecord.practice_json),
+                defer(GrandPrixRecord.qualifying_json),
+                defer(GrandPrixRecord.sprint_json),
+                defer(GrandPrixRecord.result_json),
+                defer(GrandPrixRecord.snapshots_json),
+                defer(GrandPrixRecord.events_json),
+                defer(GrandPrixRecord.pit_stops_json),
+                defer(GrandPrixRecord.chronicle_json),
+                defer(GrandPrixRecord.txt_report),
+            )
+            .where(
+                GrandPrixRecord.championship_id == champ.id,
+                GrandPrixRecord.status == "FINISHED",
+                GrandPrixRecord.round_number < gp.round_number,
+            )
             .order_by(GrandPrixRecord.round_number.desc())
         )
     ).scalars().first()
@@ -181,7 +275,8 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
         }
     )
 
-    result = simulate_grand_prix(
+    result = await asyncio.to_thread(
+        simulate_grand_prix,
         teams=teams,
         circuit=circuit,
         rules=rules,
@@ -190,6 +285,7 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
         is_sprint_weekend=gp.is_sprint,
         practice_reports=practice_objs,
         qualifying_result=qualy_obj,
+        commentary_density=commentary_density,
     )
 
     classification_dicts = [asdict(r) for r in result.race_classification]
@@ -207,7 +303,8 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
     # Re-render txt report with finalized HMAC-SHA256 seal embedded
     from f1ms_engine.narrator import render_classic_txt_report
 
-    txt_with_seal = render_classic_txt_report(
+    txt_with_seal = await asyncio.to_thread(
+        render_classic_txt_report,
         circuit=circuit,
         seed=gp.seed,
         weather_summary=result.weather_summary,
@@ -226,6 +323,7 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
             "result_hash": result_hash,
             "status": "CERTIFICADO VERIFICADO - SIMULACION UNICA",
         },
+        commentary_density=commentary_density,
     )
 
     gp.practice_json = json.dumps([asdict(r) for r in result.practice], ensure_ascii=False)
@@ -234,6 +332,7 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
             "session_name": result.qualifying.session_name,
             "weather": result.qualifying.weather.value,
             "entries": [{**asdict(e), "compound": e.compound.value} for e in result.qualifying.entries],
+            "commentary": result.qualifying.commentary,
         },
         ensure_ascii=False,
     )
@@ -259,10 +358,27 @@ async def simulate_gp_race(db: AsyncSession, gp_id: str) -> GrandPrixRecord:
     gp.result_hash = result_hash
     gp.status = "FINISHED"
 
-    # Apply post-GP PU wear, engineer affinity growth, sponsor payouts, and clear served grid penalties
+    # Apply dynamic per-car post-GP PU wear, deliver factory R&D upgrades, settle sponsors, clear penalties
     rec_by_code = {r.code: r for r in team_recs}
+    laps_by_driver = {r.driver_code: r.laps_completed for r in result.race_classification}
+    engine_wear_mult = {
+        EngineMode.SAFE: 0.78,
+        EngineMode.STANDARD: 1.0,
+        EngineMode.PUSH: 1.35,
+    }
+    total_race_laps = max(1, circuit.laps)
     for team in teams:
-        apply_post_gp_wear_and_recovery(team)
+        sheet = strategies.get(team.code)
+        seat_factors: dict[int, float] = {}
+        for drv in team.race_drivers():
+            completed = laps_by_driver.get(drv.code, total_race_laps)
+            laps_ratio = max(0.05, completed / total_race_laps)
+            plan = sheet.car_plans.get(drv.seat) if sheet else None
+            mode_mult = engine_wear_mult.get(plan.engine if plan else EngineMode.STANDARD, 1.0)
+            seat_factors[drv.seat] = round(laps_ratio * mode_mult, 3)
+
+        apply_post_gp_wear_and_recovery(team, seat_wear_factors=seat_factors)
+        deliver_pending_upgrades(team)
         settle_gp_sponsors(team, result.qualifying, result.race_classification)
         rec = rec_by_code[team.code]
         rec.pending_grid_penalties_json = "{}"
@@ -279,6 +395,7 @@ def compute_wdc_wcc_standings(
     """Aggregate World Drivers' Championship (WDC) and Constructors' Championship (WCC)."""
     driver_pts: dict[str, dict[str, Any]] = {}
     team_pts: dict[str, dict[str, Any]] = {}
+    known_drivers: dict[str, tuple[Any, Team]] = {}
 
     for rec in team_recs:
         team = record_to_team(rec)
@@ -296,6 +413,8 @@ def compute_wdc_wcc_standings(
             "podiums": 0,
             "poles": 0,
         }
+        for drv in team.drivers:
+            known_drivers[drv.code] = (drv, team)
         for drv in team.race_drivers():
             driver_pts[drv.code] = {
                 "driver_code": drv.code,
@@ -313,6 +432,51 @@ def compute_wdc_wcc_standings(
                 "dnfs": 0,
             }
 
+    def _ensure_driver(
+        code: str,
+        name_fallback: str = "",
+        team_code_fallback: str = "",
+        team_color_fallback: str = "#64748b",
+    ) -> dict[str, Any]:
+        if code in driver_pts:
+            return driver_pts[code]
+        if code in known_drivers:
+            drv_obj, team_obj = known_drivers[code]
+            entry = {
+                "driver_code": drv_obj.code,
+                "driver_name": drv_obj.name,
+                "number": drv_obj.number,
+                "nationality": drv_obj.nationality,
+                "team_code": team_obj.code,
+                "team_name": team_obj.name,
+                "team_color": team_obj.primary_color,
+                "points": 0,
+                "wins": 0,
+                "podiums": 0,
+                "poles": 0,
+                "fastest_laps": 0,
+                "dnfs": 0,
+            }
+        else:
+            tinfo = team_pts.get(team_code_fallback)
+            entry = {
+                "driver_code": code,
+                "driver_name": name_fallback or code,
+                "number": 0,
+                "nationality": "INT",
+                "team_code": team_code_fallback,
+                "team_name": tinfo["team_name"] if tinfo else team_code_fallback,
+                "team_color": tinfo["primary_color"] if tinfo else team_color_fallback,
+                "points": 0,
+                "wins": 0,
+                "podiums": 0,
+                "poles": 0,
+                "fastest_laps": 0,
+                "dnfs": 0,
+            }
+        driver_pts[code] = entry
+        return entry
+
     for gp in gps:
         if gp.status != "FINISHED":
             continue
@@ -320,15 +484,25 @@ def compute_wdc_wcc_standings(
             qdata = json.loads(gp.qualifying_json)
             if qdata.get("entries"):
                 pole = qdata["entries"][0]
-                if pole["driver_code"] in driver_pts:
-                    driver_pts[pole["driver_code"]]["poles"] += 1
+                d_row = _ensure_driver(
+                    pole["driver_code"],
+                    pole.get("driver_name", ""),
+                    pole.get("team_code", ""),
+                    pole.get("team_color", "#64748b"),
+                )
+                d_row["poles"] += 1
                 if pole["team_code"] in team_pts:
                     team_pts[pole["team_code"]]["poles"] += 1
 
         if gp.sprint_json:
             for sr in json.loads(gp.sprint_json):
-                if sr["driver_code"] in driver_pts:
-                    driver_pts[sr["driver_code"]]["points"] += int(sr.get("points", 0))
+                d_row = _ensure_driver(
+                    sr["driver_code"],
+                    sr.get("driver_name", ""),
+                    sr.get("team_code", ""),
+                    sr.get("team_color", "#64748b"),
+                )
+                d_row["points"] += int(sr.get("points", 0))
                 if sr["team_code"] in team_pts:
                     team_pts[sr["team_code"]]["points"] += int(sr.get("points", 0))
 
@@ -337,17 +511,22 @@ def compute_wdc_wcc_standings(
             tc = rr["team_code"]
             pts = int(rr.get("points", 0))
             pos = int(rr.get("position", 99))
-            if dc in driver_pts:
-                driver_pts[dc]["points"] += pts
-                if rr.get("status") == "FINISHED":
-                    if pos == 1:
-                        driver_pts[dc]["wins"] += 1
-                    if pos <= 3:
-                        driver_pts[dc]["podiums"] += 1
-                    if rr.get("fastest_lap"):
-                        driver_pts[dc]["fastest_laps"] += 1
-                else:
-                    driver_pts[dc]["dnfs"] += 1
+            d_row = _ensure_driver(
+                dc,
+                rr.get("driver_name", ""),
+                tc,
+                rr.get("team_color", "#64748b"),
+            )
+            d_row["points"] += pts
+            if rr.get("status") == "FINISHED":
+                if pos == 1:
+                    d_row["wins"] += 1
+                if pos <= 3:
+                    d_row["podiums"] += 1
+                if rr.get("fastest_lap"):
+                    d_row["fastest_laps"] += 1
+            else:
+                d_row["dnfs"] += 1
             if tc in team_pts:
                 team_pts[tc]["points"] += pts
                 if rr.get("status") == "FINISHED":

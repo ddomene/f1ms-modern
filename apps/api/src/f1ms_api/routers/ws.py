@@ -21,8 +21,8 @@ async def stream_grand_prix_replay(websocket: WebSocket, gp_id: str, speed: str 
     try:
         async with get_session_factory()() as db:
             gp = (await db.execute(select(GrandPrixRecord).where(GrandPrixRecord.id == gp_id))).scalar_one_or_none()
-        if gp is None or not gp.snapshots_json:
-            await websocket.send_json({"type": "error", "detail": "GP aún no simulado."})
+        if gp is None or gp.status != "FINISHED" or not gp.snapshots_json:
+            await websocket.send_json({"type": "error", "detail": "GP aún no simulado o finalizado."})
             await websocket.close()
             return
 
@@ -58,5 +58,6 @@ async def stream_grand_prix_replay(websocket: WebSocket, gp_id: str, speed: str 
             await asyncio.sleep(delay)
 
         await websocket.send_json({"type": "complete", "security_seal": gp.security_seal})
+        await websocket.close()
     except WebSocketDisconnect:
         return

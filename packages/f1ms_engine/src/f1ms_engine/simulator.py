@@ -5,11 +5,13 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
+from f1ms_engine.commentary import RaceCommentator
 from f1ms_engine.models import (
     DRY_COMPOUNDS,
     CarPlan,
     ChampionshipRules,
     Circuit,
+    CommentaryDensity,
     Compound,
     Driver,
     DriverRaceResult,
@@ -132,7 +134,7 @@ def _execute_pit_stop(
         st.compounds_used.append(new_compound.value)
     st.stints.append({"compound": new_compound.value, "start_lap": lap, "end_lap": lap})
     st.total_time_s += total_loss
-    crew.fatigue = min(100.0, crew.fatigue + 1.2)
+    crew.fatigue = round(min(100.0, crew.fatigue + 1.2), 1)
 
     return PitStopRecord(
         lap=lap,
@@ -157,6 +159,7 @@ def simulate_race_session(
     strategies: dict[str, TeamStrategySheet],
     seed: int,
     is_sprint: bool = False,
+    commentary_density: CommentaryDensity | str = CommentaryDensity.BALANCED,
 ) -> tuple[
     list[DriverRaceResult],
     list[PitStopRecord],
@@ -169,7 +172,13 @@ def simulate_race_session(
 ]:
     """Run a full deterministic Grand Prix (or Sprint) lap by lap."""
     rng = random.Random(seed ^ (0x5A11_7777 if is_sprint else 0xF1C4_2026))
+    density = (
+        commentary_density
+        if isinstance(commentary_density, CommentaryDensity)
+        else CommentaryDensity(str(commentary_density).upper())
+    )
     total_laps = max(10, round(circuit.laps * 0.33)) if is_sprint else circuit.laps
+    commentator = RaceCommentator(circuit=circuit, total_laps=total_laps, seed=seed, density=density)
     weather_timeline = generate_weather_timeline(total_laps, circuit.rain_probability, rng)
 
     driver_map = {d.code: (t, d) for t in teams for d in t.race_drivers()}
@@ -180,6 +189,11 @@ def simulate_race_session(
 
     grid_entries = sorted(qualifying.entries, key=lambda e: e.grid_position)
     start_weather, start_wetness = weather_timeline[0]
+    fuel_burn_per_lap = round(92.0 / max(1, circuit.laps), 4)
+    min_sprint_fuel = round(total_laps * fuel_burn_per_lap * 1.05, 1)
+    min_race_fuel = round(total_laps * fuel_burn_per_lap + 1.5, 1)
+    lap_prob_scale = min(1.35, 55.0 / max(20.0, float(total_laps)))
+    lap_time_scale = max(0.32, min(1.25, circuit.base_lap_time_s / 85.0))
 
     states: list[_CarState] = []
     for entry in grid_entries:
@@ -194,9 +208,12 @@ def simulate_race_session(
         if start_weather in (Weather.WET, Weather.MONSOON) and start_comp in DRY_COMPOUNDS:
             start_comp = optimal_compound_for_weather(start_weather, start_wetness)
 
-        fuel_kg = min(40.0, plan.fuel_load_kg) if is_sprint else plan.fuel_load_kg
-        if not rules.refueling_enabled and not is_sprint:
-            fuel_kg = max(92.0, fuel_kg)
+        if is_sprint:
+            fuel_kg = max(min_sprint_fuel, min(40.0, plan.fuel_load_kg))
+        else:
+            fuel_kg = plan.fuel_load_kg
+            if not rules.refueling_enabled:
+                fuel_kg = max(min_race_fuel, fuel_kg)
 
         # Grid staggered start offset (0.28s per slot)
         st = _CarState(
@@ -225,6 +242,7 @@ def simulate_race_session(
     fired_once: set[tuple[int, int]] = set()
 
     # Lights out launch phase (Turn 1)
+    pole_driver = states[0].driver if states else None
     for st in states:
         launch_delta = (80.0 - st.driver.str_start) * 0.022 + rng.gauss(0.0, 0.22)
         st.total_time_s = max(0.0, st.total_time_s + launch_delta)
@@ -233,6 +251,10 @@ def simulate_race_session(
         st.position = idx
 
     leader_start = states[0]
+    p2_start = states[1].driver if len(states) > 1 else None
+    best_launch_st = max(states, key=lambda s: s.grid_position - s.position)
+    best_gain = best_launch_st.grid_position - best_launch_st.position
+    best_launcher = (best_launch_st.driver, best_launch_st.team, best_gain) if best_gain >= 2 else None
     events.append(
         RaceEvent(
             lap=1,
@@ -240,9 +262,13 @@ def simulate_race_session(
             event_type="START",
             driver_code=leader_start.driver.code,
             team_code=leader_start.team.code,
-            message=(
-                f"¡Se apagan los semáforos en {circuit.name}! {leader_start.driver.name} "
-                f"({leader_start.team.code}) toma el mando al paso por la primera curva."
+            message=commentator.narrate_start(
+                leader=leader_start.driver,
+                leader_team=leader_start.team,
+                pole_driver=pole_driver,
+                p2_driver=p2_start,
+                best_launcher=best_launcher,
+                weather=start_weather,
             ),
         )
     )
@@ -250,9 +276,10 @@ def simulate_race_session(
     sc_laps_left = 0
     vsc_laps_left = 0
     red_flag_used = False
+    red_flag_restart_lap = False
     had_wet_lap = start_weather != Weather.DRY
     prev_weather = start_weather
-    fuel_burn_per_lap = round(92.0 / max(1, circuit.laps), 2)
+    prev_flag = "GREEN"
 
     for lap in range(1, total_laps + 1):
         weather, wetness = weather_timeline[lap]
@@ -267,10 +294,14 @@ def simulate_race_session(
                     event_type="WEATHER",
                     driver_code=None,
                     team_code=None,
-                    message=f"Cambio meteorológico en pista: condiciones {weather.value} (humedad {int(wetness * 100)}%).",
+                    message=commentator.narrate_weather(prev_weather, weather, wetness),
                 )
             )
             prev_weather = weather
+
+        red_flag_this_lap = False
+        is_red_restart = red_flag_restart_lap
+        red_flag_restart_lap = False
 
         flag = "GREEN"
         if sc_laps_left > 0:
@@ -280,12 +311,62 @@ def simulate_race_session(
             flag = "VSC"
             vsc_laps_left -= 1
 
-        drs_enabled = rules.drs_enabled and flag == "GREEN" and lap >= 3 and weather == Weather.DRY
+        if flag == "GREEN" and (prev_flag in ("SC", "VSC") or is_red_restart):
+            running_lead = sorted((s for s in states if s.status == "RUNNING"), key=lambda s: s.total_time_s)
+            if running_lead:
+                restart_src = "RED" if is_red_restart else prev_flag
+                events.append(
+                    RaceEvent(
+                        lap=lap,
+                        sector=1 if is_red_restart else 3,
+                        event_type="RESTART",
+                        driver_code=running_lead[0].driver.code,
+                        team_code=running_lead[0].team.code,
+                        message=commentator.narrate_restart(
+                            restart_src, running_lead[0].driver, running_lead[0].team
+                        ),
+                    )
+                )
+
+        drs_enabled = (
+            rules.drs_enabled
+            and circuit.drs_zones > 0
+            and flag == "GREEN"
+            and lap >= 3
+            and weather == Weather.DRY
+        )
 
         running = [s for s in states if s.status == "RUNNING"]
         running.sort(key=lambda s: s.total_time_s)
         for idx, st in enumerate(running, start=1):
             st.position = idx
+
+        # Announce race-pulse milestones (mid-race, closing 5 laps, final lap) at start of lap
+        if running:
+            p2_pre = running[1] if len(running) > 1 else None
+            gap_pre = round(p2_pre.total_time_s - running[0].total_time_s, 3) if p2_pre else 0.0
+            milestone_msg = commentator.check_race_milestones(
+                lap=lap,
+                flag=flag,
+                leader=running[0].driver,
+                leader_team=running[0].team,
+                leader_comp=running[0].compound,
+                leader_wear=running[0].tyre_wear,
+                p2=p2_pre.driver if p2_pre else None,
+                p2_team=p2_pre.team if p2_pre else None,
+                gap_p2=gap_pre,
+            )
+            if milestone_msg:
+                events.append(
+                    RaceEvent(
+                        lap=lap,
+                        sector=1,
+                        event_type="MILESTONE",
+                        driver_code=running[0].driver.code,
+                        team_code=running[0].team.code,
+                        message=milestone_msg,
+                    )
+                )
 
         # Track evolution improves grip over the race
         track_evo = min(0.75, (lap / max(1, total_laps)) * 0.75)
@@ -299,7 +380,12 @@ def simulate_race_session(
 
             teammate_ahead = ahead is not None and ahead.team.code == st.team.code
             teammate_behind = behind is not None and behind.team.code == st.team.code
-            pace_diff = round((behind.last_lap_s - st.last_lap_s), 3) if behind and st.last_lap_s else 0.0
+            # Positive PACE_DIFF means the trailing car was faster on the last lap (st.last_lap_s > behind.last_lap_s)
+            pace_diff = (
+                round(st.last_lap_s - behind.last_lap_s, 3)
+                if behind and st.last_lap_s > 0 and behind.last_lap_s > 0
+                else 0.0
+            )
             avg_up_wear = sum(st.team.power_unit.wear.values()) / max(1, len(st.team.power_unit.wear))
 
             ctx = {
@@ -318,12 +404,12 @@ def simulate_race_session(
                 "TRACK_WETNESS": wetness,
                 "SAFETY_CAR": flag == "SC",
                 "VSC": flag == "VSC",
-                "RED_FLAG": False,
+                "RED_FLAG": is_red_restart,
                 "DRS_ENABLED": drs_enabled,
                 "PIT_COUNT": st.pits,
                 "TEAMMATE_AHEAD": teammate_ahead,
                 "TEAMMATE_BEHIND": teammate_behind,
-                "PACE_DIFF": abs(pace_diff),
+                "PACE_DIFF": pace_diff,
                 "UP_WEAR": round(avg_up_wear, 1),
             }
 
@@ -348,7 +434,7 @@ def simulate_race_session(
                             event_type="DNF",
                             driver_code=st.driver.code,
                             team_code=st.team.code,
-                            message=f"{st.driver.name} ({st.team.code}) entra en boxes y abandona por orden del muro.",
+                            message=commentator.narrate_dnf_retire(st.driver, st.team),
                         )
                     )
                     break
@@ -359,21 +445,27 @@ def simulate_race_session(
                     )
                     pit_stops.append(rec)
                     pitted_this_lap = True
-                    err_txt = f" — ¡LENTA ({rec.stationary_time_s:.2f}s, {rec.error_reason})!" if rec.error_occurred else f" ({rec.stationary_time_s:.2f}s)"
-                    events.append(
-                        RaceEvent(
-                            lap=lap,
-                            sector=3,
-                            event_type="PIT",
-                            driver_code=st.driver.code,
-                            team_code=st.team.code,
-                            message=(
-                                f"Orden AST en boxes: {st.driver.code} ({st.team.code}) monta "
-                                f"{target_comp.value}{err_txt}."
-                            ),
-                            metadata={"stationary_s": rec.stationary_time_s, "ast": True},
+                    weather_trans = (rec.from_compound in DRY_COMPOUNDS) != (rec.to_compound in DRY_COMPOUNDS)
+                    if commentator.should_emit_pit(st.position, rec, flag, weather_trans):
+                        events.append(
+                            RaceEvent(
+                                lap=lap,
+                                sector=3,
+                                event_type="PIT",
+                                driver_code=st.driver.code,
+                                team_code=st.team.code,
+                                message=commentator.narrate_pit_stop(
+                                    driver=st.driver,
+                                    team=st.team,
+                                    rec=rec,
+                                    flag=flag,
+                                    weather=weather,
+                                    gap_ahead=gap_ahead,
+                                    is_ast=True,
+                                ),
+                                metadata={"stationary_s": rec.stationary_time_s, "ast": True},
+                            )
                         )
-                    )
 
             if st.status != "RUNNING":
                 continue
@@ -409,21 +501,31 @@ def simulate_race_session(
                     rec = _execute_pit_stop(st, lap, choice, circuit, rules, flag, None, rng)
                     pit_stops.append(rec)
                     pitted_this_lap = True
-                    err_txt = f" — ¡INCIDENCIA ({rec.stationary_time_s:.2f}s, {rec.error_reason})!" if rec.error_occurred else f" ({rec.stationary_time_s:.2f}s)"
-                    events.append(
-                        RaceEvent(
-                            lap=lap,
-                            sector=3,
-                            event_type="PIT",
-                            driver_code=st.driver.code,
-                            team_code=st.team.code,
-                            message=f"Parada de {st.driver.code} ({st.team.code}): cambia a {choice.value}{err_txt}.",
-                            metadata={"stationary_s": rec.stationary_time_s, "ast": False},
+                    weather_trans = (rec.from_compound in DRY_COMPOUNDS) != (rec.to_compound in DRY_COMPOUNDS)
+                    if commentator.should_emit_pit(st.position, rec, flag, weather_trans):
+                        events.append(
+                            RaceEvent(
+                                lap=lap,
+                                sector=3,
+                                event_type="PIT",
+                                driver_code=st.driver.code,
+                                team_code=st.team.code,
+                                message=commentator.narrate_pit_stop(
+                                    driver=st.driver,
+                                    team=st.team,
+                                    rec=rec,
+                                    flag=flag,
+                                    weather=weather,
+                                    gap_ahead=gap_ahead,
+                                    is_ast=False,
+                                ),
+                                metadata={"stationary_s": rec.stationary_time_s, "ast": False},
+                            )
                         )
-                    )
 
-            # Mechanical / Reliability DNF check
-            avg_pu_wear = sum(st.team.power_unit.wear.values()) / max(1, len(st.team.power_unit.wear))
+            # Mechanical / Reliability DNF check (using per-car seat PU wear)
+            seat_pu_wear = st.team.power_unit.wear_for_seat(st.driver.seat)
+            avg_pu_wear = sum(seat_pu_wear.values()) / max(1, len(seat_pu_wear))
             eng_stress = 1.45 if st.engine_mode == EngineMode.PUSH else (0.75 if st.engine_mode == EngineMode.SAFE else 1.0)
             rel_rating = (
                 0.55 * st.team.power_unit.reliability
@@ -432,6 +534,7 @@ def simulate_race_session(
             )
             dnf_prob = (
                 0.00055
+                * lap_prob_scale
                 * rules.reliability_failure_scale
                 * eng_stress
                 * max(0.35, (105.0 - rel_rating) / 22.0)
@@ -447,14 +550,15 @@ def simulate_race_session(
                         "rotura de suspensión delantera",
                     ]
                 )
+                dnf_sec = commentator.rng.choice([1, 2, 3])
                 events.append(
                     RaceEvent(
                         lap=lap,
-                        sector=2,
+                        sector=dnf_sec,
                         event_type="DNF",
                         driver_code=st.driver.code,
                         team_code=st.team.code,
-                        message=f"¡BANDERA AMARILLA! {st.driver.name} ({st.team.code}) abandona: {st.dnf_reason}.",
+                        message=commentator.narrate_dnf_mechanical(dnf_sec, st.driver, st.team, st.dnf_reason),
                     )
                 )
                 if flag == "GREEN" and rng.random() < circuit.sc_probability * 0.65 and lap < total_laps - 2:
@@ -463,11 +567,11 @@ def simulate_race_session(
                         events.append(
                             RaceEvent(
                                 lap=lap,
-                                sector=2,
+                                sector=dnf_sec,
                                 event_type="SC",
                                 driver_code=None,
                                 team_code=None,
-                                message="¡SAFETY CAR EN PISTA! Dirección de Carrera neutraliza el Gran Premio.",
+                                message=commentator.narrate_sc(cause_crash=False),
                             )
                         )
                     else:
@@ -475,11 +579,11 @@ def simulate_race_session(
                         events.append(
                             RaceEvent(
                                 lap=lap,
-                                sector=2,
+                                sector=dnf_sec,
                                 event_type="VSC",
                                 driver_code=None,
                                 team_code=None,
-                                message="¡VIRTUAL SAFETY CAR (VSC)! Los pilotos reducen ritmo para retirar el monoplaza.",
+                                message=commentator.narrate_vsc(),
                             )
                         )
                 continue
@@ -487,48 +591,45 @@ def simulate_race_session(
             # Driver crash / off-track mistake check
             crash_mult = 1.65 if st.pace == PaceMode.ATTACK else (1.25 if st.pace == PaceMode.PUSH else 0.85)
             wet_mult = 1.8 if weather in (Weather.WET, Weather.MONSOON) else 1.0
-            crash_prob = 0.00038 * crash_mult * wet_mult * max(0.35, (102.0 - st.driver.con) / 22.0)
+            crash_prob = 0.00038 * lap_prob_scale * crash_mult * wet_mult * max(0.35, (102.0 - st.driver.con) / 22.0)
             if flag == "GREEN" and rng.random() < crash_prob:
                 if rng.random() < 0.42:
                     st.status = "DNF"
                     st.dnf_reason = "accidente contra las protecciones"
+                    crash_sec = commentator.rng.choice([1, 2, 3])
                     events.append(
                         RaceEvent(
                             lap=lap,
-                            sector=2,
+                            sector=crash_sec,
                             event_type="DNF",
                             driver_code=st.driver.code,
                             team_code=st.team.code,
-                            message=f"¡ACCIDENTE! {st.driver.name} ({st.team.code}) golpea el muro y queda fuera.",
+                            message=commentator.narrate_dnf_crash(crash_sec, st.driver, st.team),
                         )
                     )
                     if not red_flag_used and lap < total_laps - 6 and rng.random() < 0.22:
                         red_flag_used = True
+                        red_flag_this_lap = True
                         events.append(
                             RaceEvent(
                                 lap=lap,
-                                sector=3,
+                                sector=crash_sec,
                                 event_type="RED_FLAG",
                                 driver_code=None,
                                 team_code=None,
-                                message="¡BANDERA ROJA! Carrera detenida para reparar las barreras. Cambio libre de neumáticos.",
+                                message=commentator.narrate_red_flag(crash_sec),
                             )
                         )
-                        # Bunch field cleanly on restart
-                        leader_t = running[0].total_time_s
-                        for r_idx, other in enumerate(running):
-                            if other.status == "RUNNING":
-                                other.total_time_s = leader_t + r_idx * 0.32
                     elif lap < total_laps - 2:
                         sc_laps_left = rng.randint(2, 4)
                         events.append(
                             RaceEvent(
                                 lap=lap,
-                                sector=2,
+                                sector=crash_sec,
                                 event_type="SC",
                                 driver_code=None,
                                 team_code=None,
-                                message="¡SAFETY CAR desplegado tras el accidente en pista!",
+                                message=commentator.narrate_sc(cause_crash=True),
                             )
                         )
                     continue
@@ -537,60 +638,68 @@ def simulate_race_session(
                     st.total_time_s += rng.uniform(1.6, 3.8)
                     if rng.random() < 0.25:
                         st.penalty_seconds += 5
+                        pen_sec = commentator.rng.choice([1, 2, 3])
                         events.append(
                             RaceEvent(
                                 lap=lap,
-                                sector=2,
+                                sector=pen_sec,
                                 event_type="PENALTY",
                                 driver_code=st.driver.code,
                                 team_code=st.team.code,
-                                message=f"Sanción de +5s a {st.driver.code} ({st.team.code}) por reiterar límites de pista.",
+                                message=commentator.narrate_track_limits_penalty(pen_sec, st.driver, st.team),
                             )
                         )
 
             # --- Lap time physics ---
-            car_score = _car_circuit_score(st.team, circuit)
+            car_score = _car_circuit_score(st.team, circuit, seat=st.driver.seat)
             drv_pace = 0.70 * st.driver.pac + 0.15 * st.driver.con + 0.15 * (
                 st.driver.wet if weather != Weather.DRY else st.driver.tyr
             )
-            car_delta = (82.0 - car_score) * 0.056
-            drv_delta = (82.0 - drv_pace) * 0.030
-            setup_delta = (100.0 - st.setup_confidence) * 0.008
+            car_delta = (82.0 - car_score) * 0.056 * lap_time_scale
+            drv_delta = (82.0 - drv_pace) * 0.030 * lap_time_scale
+            setup_delta = (100.0 - st.setup_confidence) * 0.008 * lap_time_scale
 
-            # Fuel mass effect (~0.032s per kg)
-            fuel_delta = st.fuel_kg * 0.032
+            # Fuel mass effect (~0.032s per kg scaled by lap duration)
+            fuel_delta = st.fuel_kg * 0.032 * lap_time_scale
 
             # Tyre & weather physics
-            tyre_delta = tyre_lap_time_delta(st.compound, st.tyre_wear, st.tyre_age, weather, wetness)
+            tyre_delta = tyre_lap_time_delta(st.compound, st.tyre_wear, st.tyre_age, weather, wetness) * lap_time_scale
 
             # Pace / ERS / Engine deltas
-            pace_delta = PACE_TIME_DELTA[st.pace]
+            pace_delta = PACE_TIME_DELTA[st.pace] * lap_time_scale
             ers_delta = 0.0
             if st.ers_mode == ErsMode.OVERTAKE and st.ers_pct >= 12.0:
-                ers_delta = -0.34
+                ers_delta = -0.34 * lap_time_scale
                 st.ers_pct = max(0.0, st.ers_pct - 14.0)
             elif st.ers_mode == ErsMode.DEPLOY and st.ers_pct >= 8.0:
-                ers_delta = -0.18
+                ers_delta = -0.18 * lap_time_scale
                 st.ers_pct = max(0.0, st.ers_pct - 7.5)
             elif st.ers_mode == ErsMode.HARVEST:
-                ers_delta = 0.24
+                ers_delta = 0.24 * lap_time_scale
                 st.ers_pct = min(100.0, st.ers_pct + 11.0)
             else:
                 st.ers_pct = min(100.0, st.ers_pct + 2.5)
 
-            engine_delta = -0.16 if st.engine_mode == EngineMode.PUSH else (0.18 if st.engine_mode == EngineMode.SAFE else 0.0)
+            engine_delta = (
+                (-0.16 if st.engine_mode == EngineMode.PUSH else (0.18 if st.engine_mode == EngineMode.SAFE else 0.0))
+                * lap_time_scale
+            )
 
             # Dirty air & DRS interaction when following closely
             dirty_air_delta = 0.0
             drs_delta = 0.0
             if ahead and gap_ahead < 1.8 and flag == "GREEN":
-                dirty_air_mitigation = st.team.head_of_aero.dirty_air_control / 100.0
-                dirty_air_delta = 0.34 * (1.25 - dirty_air_mitigation * 0.65)
-                if drs_enabled and gap_ahead <= 1.0:
+                if circuit.category == "OVAL_NA":
+                    # Oval draft/slipstream pulls trailing cars faster rather than pure road-course dirty air
+                    dirty_air_delta = -0.16 * lap_time_scale
+                else:
+                    dirty_air_mitigation = st.team.head_of_aero.dirty_air_control / 100.0
+                    dirty_air_delta = 0.34 * (1.25 - dirty_air_mitigation * 0.65) * lap_time_scale
+                if drs_enabled and circuit.drs_zones > 0 and gap_ahead <= 1.0:
                     drs_eff = (st.team.head_of_aero.drs_efficiency / 100.0) * 0.28
-                    drs_delta = -(0.22 + drs_eff) * min(3, max(1, circuit.drs_zones)) * 0.55
+                    drs_delta = -(0.22 + drs_eff) * min(3, circuit.drs_zones) * 0.55 * lap_time_scale
 
-            sigma = max(0.08, 0.26 - (st.driver.con / 100.0) * 0.16)
+            sigma = max(0.05, (0.26 - (st.driver.con / 100.0) * 0.16) * lap_time_scale)
             lap_time = (
                 circuit.base_lap_time_s
                 + car_delta
@@ -622,9 +731,45 @@ def simulate_race_session(
             st.laps_completed = lap
             if flag == "GREEN" and not pitted_this_lap and lap_time < st.best_lap_s:
                 st.best_lap_s = lap_time
+                live_fl_msg = commentator.check_live_fastest_lap(
+                    lap=lap,
+                    driver=st.driver,
+                    team=st.team,
+                    lap_time_s=lap_time,
+                    sectors=(s1, s2, s3),
+                    compound=st.compound,
+                    tyre_age=st.tyre_age,
+                )
+                if live_fl_msg:
+                    events.append(
+                        RaceEvent(
+                            lap=lap,
+                            sector=3,
+                            event_type="FASTEST_LAP",
+                            driver_code=st.driver.code,
+                            team_code=st.team.code,
+                            message=live_fl_msg,
+                            metadata={"lap_time_s": lap_time, "live": True},
+                        )
+                    )
 
             # Update fuel and tyre wear
-            st.fuel_kg = max(1.0, st.fuel_kg - fuel_burn_per_lap * (0.45 if flag == "SC" else 1.0))
+            fuel_used = fuel_burn_per_lap * (0.45 if flag == "SC" else 1.0)
+            st.fuel_kg = round(max(0.0, st.fuel_kg - fuel_used), 2)
+            if st.fuel_kg <= 0.0 and lap < total_laps:
+                st.status = "DNF"
+                st.dnf_reason = "sin combustible en pista"
+                events.append(
+                    RaceEvent(
+                        lap=lap,
+                        sector=3,
+                        event_type="DNF",
+                        driver_code=st.driver.code,
+                        team_code=st.team.code,
+                        message=commentator.narrate_dnf_fuel(st.driver, st.team),
+                    )
+                )
+                continue
             st.tyre_wear = min(
                 100.0,
                 st.tyre_wear
@@ -640,9 +785,38 @@ def simulate_race_session(
             )
             st.tyre_age += 1
 
-        # Resolve overtaking battles, team orders, and SC bunching
+        # Resolve Red Flag free tyre swap + field bunching cleanly AFTER all running cars finish the lap
         running = [s for s in states if s.status == "RUNNING"]
-        if flag == "SC" and len(running) > 1:
+        if red_flag_this_lap and running:
+            flag = "RED"
+            red_flag_restart_lap = True
+            sc_laps_left = 0
+            vsc_laps_left = 0
+            running.sort(key=lambda s: s.total_time_s)
+            leader_t = running[0].total_time_s
+            for r_idx, car in enumerate(running):
+                car.total_time_s = round(leader_t + r_idx * 0.32, 3)
+                if weather != Weather.DRY:
+                    new_comp = optimal_compound_for_weather(weather, wetness)
+                else:
+                    laps_rem = total_laps - lap
+                    if Compound.MEDIUM.value not in car.compounds_used and laps_rem <= 28:
+                        new_comp = Compound.MEDIUM
+                    elif Compound.HARD.value not in car.compounds_used and laps_rem > 16:
+                        new_comp = Compound.HARD
+                    elif Compound.SOFT.value not in car.compounds_used and laps_rem <= 16:
+                        new_comp = Compound.SOFT
+                    else:
+                        new_comp = Compound.MEDIUM if laps_rem <= 25 else Compound.HARD
+                if car.stints:
+                    car.stints[-1]["end_lap"] = lap
+                car.compound = new_comp
+                car.tyre_wear = 0.0
+                car.tyre_age = 0
+                if new_comp.value not in car.compounds_used:
+                    car.compounds_used.append(new_comp.value)
+                car.stints.append({"compound": new_comp.value, "start_lap": lap, "end_lap": total_laps})
+        elif flag == "SC" and len(running) > 1:
             running.sort(key=lambda s: s.total_time_s)
             base_t = running[0].total_time_s
             for r_idx, car in enumerate(running):
@@ -666,43 +840,97 @@ def simulate_race_session(
                     front.total_time_s, back.total_time_s = back.total_time_s + 0.18, front.total_time_s
                     front.team_order_mode = "Free"
                     back.team_order_mode = "Free"
+                    swap_sec = commentator.rng.choice([1, 2, 3])
                     events.append(
                         RaceEvent(
                             lap=lap,
-                            sector=2,
+                            sector=swap_sec,
                             event_type="AST_ORDER",
                             driver_code=back.driver.code,
                             team_code=back.team.code,
-                            message=f"Orden de equipo ({front.team.code}): {front.driver.code} cede posición a {back.driver.code}.",
+                            message=commentator.narrate_team_order_swap(
+                                sector=swap_sec,
+                                team=front.team,
+                                yielding=front.driver,
+                                passing=back.driver,
+                                new_pos=i,
+                            ),
                         )
                     )
                     continue
 
                 if prev_order[front.driver.code] > prev_order[back.driver.code]:
+                    # Honor TEAM_ORDER Hold between teammates
+                    if (
+                        front.team.code == back.team.code
+                        and (front.team_order_mode == "Hold" or back.team_order_mode == "Hold")
+                    ):
+                        front.total_time_s = round(back.total_time_s + 0.14, 3)
+                        continue
                     # 'front' just passed 'back'; test overtaking difficulty vs driver skill
                     pass_skill = (front.driver.ovt - back.driver.def_rating) * 0.008
                     pass_prob = max(0.25, min(0.95, 1.05 - circuit.overtaking_difficulty * 0.55 + pass_skill))
                     if rng.random() > pass_prob:
                         # Blocked! Defender holds position by 0.14s
                         front.total_time_s = round(back.total_time_s + 0.14, 3)
-                    else:
-                        front.overtakes_made += 1
-                        if i <= 6 or rng.random() < 0.25:
+                        if commentator.should_emit_defense(lap, i):
+                            def_sec = commentator.rng.choice([1, 2, 3])
                             events.append(
                                 RaceEvent(
                                     lap=lap,
-                                    sector=rng.choice([1, 2, 3]),
+                                    sector=def_sec,
+                                    event_type="DEFENSE",
+                                    driver_code=back.driver.code,
+                                    team_code=back.team.code,
+                                    message=commentator.narrate_defense(
+                                        sector=def_sec,
+                                        position=i,
+                                        defender=back.driver,
+                                        defender_team=back.team,
+                                        attacker=front.driver,
+                                        attacker_team=front.team,
+                                    ),
+                                )
+                            )
+                    else:
+                        front.overtakes_made += 1
+                        ovt_sec = commentator.rng.choice([1, 2, 3])
+                        msg, is_revenge = commentator.narrate_overtake(
+                            lap=lap,
+                            sector=ovt_sec,
+                            position=i,
+                            front=front.driver,
+                            front_team=front.team,
+                            front_comp=front.compound,
+                            front_wear=front.tyre_wear,
+                            back=back.driver,
+                            back_team=back.team,
+                            back_comp=back.compound,
+                            back_wear=back.tyre_wear,
+                            drs_enabled=drs_enabled,
+                            ers_mode=front.ers_mode,
+                            pace_mode=front.pace,
+                            weather=weather,
+                        )
+                        if commentator.should_emit_overtake(
+                            lap=lap,
+                            position=i,
+                            teammates=front.team.code == back.team.code,
+                            is_revenge=is_revenge,
+                        ):
+                            events.append(
+                                RaceEvent(
+                                    lap=lap,
+                                    sector=ovt_sec,
                                     event_type="OVERTAKE",
                                     driver_code=front.driver.code,
                                     team_code=front.team.code,
-                                    message=(
-                                        f"¡Adelantamiento por P{i}! {front.driver.code} ({front.team.code}) "
-                                        f"supera a {back.driver.code} ({back.team.code})."
-                                    ),
+                                    message=msg,
                                 )
                             )
 
         running.sort(key=lambda s: s.total_time_s)
+        prev_flag = flag
         leader_time = running[0].total_time_s if running else 0.0
         frames: list[LapCarFrame] = []
         for idx, st in enumerate(running, start=1):
@@ -785,10 +1013,7 @@ def simulate_race_session(
                             event_type="PENALTY",
                             driver_code=st.driver.code,
                             team_code=st.team.code,
-                            message=(
-                                f"Sanción reglamentaria de +30s a {st.driver.code} ({st.team.code}) "
-                                "por no emplear al menos 2 compuestos secos distintos."
-                            ),
+                            message=commentator.narrate_two_compounds_penalty(st.driver, st.team),
                         )
                     )
 
@@ -813,12 +1038,13 @@ def simulate_race_session(
                 event_type="FASTEST_LAP",
                 driver_code=fl_st.driver.code,
                 team_code=fl_st.team.code,
-                message=f"Vuelta rápida del GP (púrpura): {fl_st.driver.name} ({fl_st.team.code}) con {fastest_lap_time:.3f}s.",
+                message=commentator.narrate_final_fastest_lap(fl_st.driver, fl_st.team, fastest_lap_time),
             )
         )
 
     pts_table = rules.sprint_points if is_sprint else rules.race_points
     win_total = (finishers[0].total_time_s + finishers[0].penalty_seconds) if finishers else 0.0
+    leader_avg_lap = max(12.0, win_total / max(1, total_laps)) if win_total > 0 else max(12.0, circuit.base_lap_time_s)
 
     classification: list[DriverRaceResult] = []
     ordered_all = finishers + dnfs
@@ -826,10 +1052,20 @@ def simulate_race_session(
     dotd_driver: str | None = None
 
     for pos, st in enumerate(ordered_all, start=1):
-        if st.stints:
-            st.stints[-1]["end_lap"] = st.laps_completed
         eff_total = round(st.total_time_s + st.penalty_seconds, 3)
         gap = round(eff_total - win_total, 3) if st.status == "RUNNING" else 0.0
+        laps_down = (
+            min(max(0, total_laps - 1), int(gap // leader_avg_lap))
+            if (st.status == "RUNNING" and pos > 1 and gap >= leader_avg_lap)
+            else 0
+        )
+        reported_laps = (
+            max(1, st.laps_completed - laps_down)
+            if (st.status == "RUNNING" and laps_down > 0)
+            else st.laps_completed
+        )
+        if st.stints:
+            st.stints[-1]["end_lap"] = reported_laps
         pts = pts_table[pos - 1] if (st.status == "RUNNING" and pos - 1 < len(pts_table)) else 0
         is_fl = st.driver.code == fastest_lap_driver
         if (
@@ -869,7 +1105,7 @@ def simulate_race_session(
                 team_code=st.team.code,
                 team_name=st.team.name,
                 team_color=st.team.primary_color,
-                laps_completed=st.laps_completed,
+                laps_completed=reported_laps,
                 total_time_s=eff_total,
                 gap_to_leader_s=gap,
                 best_lap_s=round(st.best_lap_s, 3) if st.best_lap_s < 9000 else 0.0,
@@ -882,20 +1118,29 @@ def simulate_race_session(
                 dnf_reason=st.dnf_reason,
                 rating=rating,
                 overtakes_made=st.overtakes_made,
+                laps_down=laps_down,
                 stints=list(st.stints),
             )
         )
 
-    if classification:
-        w = classification[0]
+    if classification and finishers:
+        w_st = finishers[0]
+        p2_fin = finishers[1] if len(finishers) > 1 else None
+        gap_fin = classification[1].gap_to_leader_s if len(classification) > 1 else 0.0
         events.append(
             RaceEvent(
                 lap=total_laps,
                 sector=3,
                 event_type="FINISH",
-                driver_code=w.driver_code,
-                team_code=w.team_code,
-                message=f"¡BANDERA A CUADROS! {w.driver_name} ({w.team_name}) gana en {circuit.name}.",
+                driver_code=w_st.driver.code,
+                team_code=w_st.team.code,
+                message=commentator.narrate_finish(
+                    winner=w_st.driver,
+                    winner_team=w_st.team,
+                    p2=p2_fin.driver if p2_fin else None,
+                    p2_team=p2_fin.team if p2_fin else None,
+                    gap_p2=gap_fin,
+                ),
             )
         )
 
@@ -922,6 +1167,7 @@ def simulate_grand_prix(
     practice_reports: list[PracticeDriverReport] | None = None,
     qualifying_result: QualifyingResult | None = None,
     seal_metadata: dict[str, str] | None = None,
+    commentary_density: CommentaryDensity | str = CommentaryDensity.BALANCED,
 ) -> GrandPrixResult:
     """Orchestrate a complete GP weekend: FP1-FP3 -> Qualy -> [Sprint] -> Race + Editorial & .txt."""
     strats: dict[str, TeamStrategySheet] = dict(strategies or {})
@@ -956,15 +1202,25 @@ def simulate_grand_prix(
             seed=seed,
         )
 
-    # 3. Optional Sprint
+    # 3. Optional Sprint (PU grid penalties apply only to the main Grand Prix, not Sprint)
     sprint_classification: list[DriverRaceResult] | None = None
     if is_sprint_weekend and rules.sprint_points:
+        sprint_strats = {
+            code: TeamStrategySheet(
+                team_code=s.team_code,
+                car_plans=s.car_plans,
+                raw_orders=s.raw_orders,
+                raw_text=s.raw_text,
+                grid_penalties={},
+            )
+            for code, s in strats.items()
+        }
         sprint_qualy = simulate_qualifying(
             teams=teams,
             circuit=circuit,
             rules=rules,
             setup_confidences=confidences,
-            strategies=strats,
+            strategies=sprint_strats,
             seed=seed + 77,
             session_name="Sprint Shootout",
         )
@@ -974,7 +1230,7 @@ def simulate_grand_prix(
             rules=rules,
             qualifying=sprint_qualy,
             setup_confidences=confidences,
-            strategies=strats,
+            strategies=sprint_strats,
             seed=seed + 77,
             is_sprint=True,
         )
@@ -998,6 +1254,7 @@ def simulate_grand_prix(
         strategies=strats,
         seed=seed,
         is_sprint=False,
+        commentary_density=commentary_density,
     )
 
     chronicle = build_editorial_chronicle(
@@ -1010,6 +1267,7 @@ def simulate_grand_prix(
         fastest_lap_driver=fl_driver,
         fastest_lap_time=fl_time,
         driver_of_the_day=dotd,
+        seed=seed,
     )
 
     txt_report = render_classic_txt_report(
@@ -1025,6 +1283,7 @@ def simulate_grand_prix(
         fastest_lap_time=fl_time,
         driver_of_the_day=dotd,
         seal_metadata=seal_metadata,
+        commentary_density=str(commentary_density.value if isinstance(commentary_density, CommentaryDensity) else commentary_density),
     )
 
     return GrandPrixResult(

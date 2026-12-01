@@ -51,8 +51,29 @@ export const FactoryRDPage: React.FC<Props> = ({
   }
 
   useEffect(() => {
-    if (selectedTeamId) loadTeam(selectedTeamId).catch((e) => setErr(e.message));
+    if (!selectedTeamId) return;
+    let cancelled = false;
+    setErr(null);
+    api
+      .getTeam(selectedTeamId)
+      .then((data) => {
+        if (!cancelled) setTeam(data);
+      })
+      .catch((e) => {
+        if (!cancelled) setErr(e.message);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedTeamId]);
+
+  useEffect(() => {
+    if (!team) return;
+    const worksOnly = new Set(["ice", "turbo", "ers", "gearbox"]);
+    if (targetCategory === "POWER_UNIT" && !team.power_unit?.is_works_manufacturer && worksOnly.has(partName)) {
+      setPartName("ers_mapping");
+    }
+  }, [team, targetCategory, partName]);
 
   async function submitProject(e: React.FormEvent) {
     e.preventDefault();
@@ -85,6 +106,7 @@ export const FactoryRDPage: React.FC<Props> = ({
       const res = await api.installPuUnit(team.id, installSeat, component);
       setMsg(res.message);
       await loadTeam(team.id);
+      await onRefresh();
     } catch (ex: any) {
       setErr(ex.message);
     }
@@ -92,10 +114,15 @@ export const FactoryRDPage: React.FC<Props> = ({
 
   if (!team) return <div className="card">Selecciona una escudería para gestionar su fábrica e I+D.</div>;
 
-  const capPct = Math.min(100, Math.round((team.cost_cap_spent_usd / Math.max(1, costCapUsd)) * 100));
+  const isRedacted = Boolean(team.private_redacted || team.budget_usd == null);
+  const capPct = isRedacted
+    ? 0
+    : Math.min(100, Math.round((Number(team.cost_cap_spent_usd || 0) / Math.max(1, costCapUsd)) * 100));
   const pu = team.power_unit;
   const car = team.car;
   const eng = team.engineering;
+  const seatWearMap = pu.car_wear?.[String(installSeat)] || pu.wear || {};
+  const seatUnitsMap = pu.car_units_used?.[String(installSeat)] || pu.units_used || {};
 
   return (
     <div>
@@ -121,13 +148,15 @@ export const FactoryRDPage: React.FC<Props> = ({
         <div className="kpi-box">
           <div className="kpi-label">Presupuesto Disponible</div>
           <div className="kpi-value mono" style={{ color: "var(--green)" }}>
-            ${(team.budget_usd / 1_000_000).toFixed(2)}M
+            {isRedacted ? "Confidencial" : `$${(Number(team.budget_usd) / 1_000_000).toFixed(2)}M`}
           </div>
         </div>
         <div className="kpi-box">
-          <div className="kpi-label">Cost Cap FIA ({capPct}%)</div>
+          <div className="kpi-label">Cost Cap FIA ({isRedacted ? "—" : `${capPct}%`})</div>
           <div className="kpi-value mono">
-            ${(team.cost_cap_spent_usd / 1_000_000).toFixed(1)}M / ${(costCapUsd / 1_000_000).toFixed(0)}M
+            {isRedacted
+              ? "Confidencial"
+              : `$${(Number(team.cost_cap_spent_usd) / 1_000_000).toFixed(1)}M / $${(costCapUsd / 1_000_000).toFixed(0)}M`}
           </div>
           <div className="progress-bar" style={{ marginTop: 6 }}>
             <div className="progress-fill" style={{ width: `${capPct}%`, background: capPct > 85 ? "var(--f1-red)" : "var(--cyan)" }} />
@@ -136,7 +165,9 @@ export const FactoryRDPage: React.FC<Props> = ({
         <div className="kpi-box">
           <div className="kpi-label">Túnel Viento (ATR) / CFD</div>
           <div className="kpi-value mono" style={{ color: "var(--cyan)" }}>
-            {eng.atr_hours_remaining}h · {eng.cfd_runs_remaining} CFD
+            {isRedacted || eng.atr_hours_remaining == null
+              ? "Confidencial"
+              : `${eng.atr_hours_remaining}h · ${eng.cfd_runs_remaining} CFD`}
           </div>
         </div>
         <div className="kpi-box">
@@ -150,8 +181,61 @@ export const FactoryRDPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {msg && <div className="alert alert-ok">{msg}</div>}
-      {err && <div className="alert alert-error">{err}</div>}
+      {msg && (
+        <div className="alert alert-ok" role="status" aria-live="polite">
+          {msg}
+        </div>
+      )}
+      {err && (
+        <div className="alert alert-error" role="alert" aria-live="assertive">
+          {err}
+        </div>
+      )}
+
+      {/* Pending R&D Pipeline (Lead-time delivery) */}
+      {!isRedacted && (team.pending_upgrades || []).length > 0 && (
+        <div className="card" style={{ borderLeft: "4px solid var(--amber)" }}>
+          <div className="card-header">
+            <h3 className="card-title">
+              <Flame size={16} color="#f59e0b" /> Mejoras en Camino en Fábrica ({team.pending_upgrades.length})
+            </h3>
+            <span className="badge badge-amber">Instalación automática tras completar GPs</span>
+          </div>
+          <table className="f1-table">
+            <thead>
+              <tr>
+                <th>Tipo</th>
+                <th>Departamento</th>
+                <th>Pieza</th>
+                <th>Ganancia Proyectada</th>
+                <th>Entrega Estimada</th>
+              </tr>
+            </thead>
+            <tbody>
+              {team.pending_upgrades.map((up: any) => (
+                <tr key={up.id}>
+                  <td><span className="badge badge-cyan">{up.kind}</span></td>
+                  <td className="mono">{up.target_category}</td>
+                  <td className="mono">
+                    <strong>{up.part_name}</strong>{" "}
+                    {up.kind === "DESIGN" && up.target_category === "CAR" && (
+                      <span className="badge">Spec-{up.new_spec_version}</span>
+                    )}
+                  </td>
+                  <td className="mono" style={{ color: "var(--green)" }}>
+                    +{Number(up.rating_gain).toFixed(2)} pts
+                  </td>
+                  <td>
+                    <span className="badge badge-amber">
+                      Llega en {up.gps_remaining} {up.gps_remaining === 1 ? "GP" : "GPs"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="grid-2">
         {/* 6 Car Parts */}
@@ -202,8 +286,8 @@ export const FactoryRDPage: React.FC<Props> = ({
           <div style={{ display: "grid", gap: 10 }}>
             {PU_PARTS.map((p) => {
               const rating = Number(pu[p.key] || 75);
-              const wear = Number(pu.wear?.[p.key] || 0);
-              const used = Number(pu.units_used?.[p.key] || 1);
+              const wear = Number(seatWearMap[p.key] ?? 0);
+              const used = Number(seatUnitsMap[p.key] ?? 1);
               return (
                 <div key={p.key} className="kpi-box">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>

@@ -96,45 +96,66 @@ def train_pit_crew(team: Team, focus: PitFocus) -> PitTrainingReport:
     )
 
 
-def apply_post_gp_wear_and_recovery(team: Team, laps_ratio: float = 1.0) -> dict[str, float]:
-    """Apply Power Unit wear from a completed GP and grow Driver-Engineer affinity."""
+def apply_post_gp_wear_and_recovery(
+    team: Team,
+    laps_ratio: float = 1.0,
+    seat_wear_factors: dict[int, float] | None = None,
+) -> dict[str, float]:
+    """Apply per-car Power Unit wear from a completed GP (laps & engine mode) and grow affinity."""
     pu = team.power_unit
     cooling_factor = 1.18 - (pu.cooling_package / 100.0) * 0.34
     rel_factor = 1.15 - (pu.reliability / 100.0) * 0.30
-    deltas = {
-        PowerUnitPart.ICE.value: round(12.5 * laps_ratio * cooling_factor * rel_factor, 1),
-        PowerUnitPart.TURBO.value: round(11.0 * laps_ratio * cooling_factor * rel_factor, 1),
-        PowerUnitPart.ERS.value: round(9.5 * laps_ratio * rel_factor, 1),
-        PowerUnitPart.GEARBOX.value: round(10.5 * laps_ratio * rel_factor, 1),
+    base_rates = {
+        PowerUnitPart.ICE.value: 12.5 * cooling_factor * rel_factor,
+        PowerUnitPart.TURBO.value: 11.0 * cooling_factor * rel_factor,
+        PowerUnitPart.ERS.value: 9.5 * rel_factor,
+        PowerUnitPart.GEARBOX.value: 10.5 * rel_factor,
     }
-    for comp, delta in deltas.items():
-        pu.wear[comp] = round(min(100.0, pu.wear.get(comp, 0.0) + delta), 1)
+    accum: dict[str, float] = {k: 0.0 for k in base_rates}
+    for seat in (1, 2):
+        raw_factor = seat_wear_factors.get(seat, laps_ratio) if seat_wear_factors is not None else laps_ratio
+        factor = max(0.05, min(2.0, float(raw_factor)))
+        seat_w = pu.wear_for_seat(seat)
+        for comp, rate in base_rates.items():
+            delta = round(rate * factor, 1)
+            seat_w[comp] = round(min(100.0, seat_w.get(comp, 0.0) + delta), 1)
+            accum[comp] += delta
+    pu.sync_aggregate_wear()
 
     for eng in team.race_engineers:
         eng.driver_affinity = round(min(100.0, eng.driver_affinity + 2.2), 1)
 
-    return deltas
+    return {comp: round(total / 2.0, 1) for comp, total in accum.items()}
 
 
 def install_new_pu_component(
     team: Team,
     component: PowerUnitPart,
     rules: ChampionshipRules,
+    seat: int = 1,
 ) -> tuple[int, str]:
-    """Install a fresh PU/Gearbox unit, resetting wear to 0% and returning grid penalty places."""
+    """Install a fresh PU/Gearbox unit on a specific car seat (1 or 2), resetting only that car's wear."""
+    if seat not in (1, 2):
+        raise ValueError(f"Asiento inválido para instalación de UP: {seat}")
     key = component.value
     pu = team.power_unit
-    pu.units_used[key] = pu.units_used.get(key, 1) + 1
-    pu.wear[key] = 0.0
+    seat_units = pu.units_used_for_seat(seat)
+    seat_wear = pu.wear_for_seat(seat)
+    seat_units[key] = seat_units.get(key, 1) + 1
+    seat_wear[key] = 0.0
+    pu.sync_aggregate_wear()
 
     quota = rules.pu_quotas.get(key, 4)
-    extra = pu.units_used[key] - quota
+    extra = seat_units[key] - quota
     if extra <= 0:
-        return 0, f"Nueva unidad de {key.upper()} instalada ({pu.units_used[key]}/{quota}). Sin sanción."
+        return (
+            0,
+            f"Coche #{seat}: nueva unidad de {key.upper()} instalada ({seat_units[key]}/{quota}). Sin sanción.",
+        )
     penalty = rules.grid_penalty_first_extra if extra == 1 else rules.grid_penalty_next_extra
     return (
         penalty,
-        f"Nueva unidad de {key.upper()} (#{pu.units_used[key]}, cupo {quota}): +{penalty} plazas de sanción en parrilla.",
+        f"Coche #{seat}: nueva unidad de {key.upper()} (#{seat_units[key]}, cupo {quota}): +{penalty} plazas de sanción en parrilla.",
     )
 
 
@@ -292,15 +313,28 @@ def rollover_season(
             team.car.spec_versions[part.value] = 1
             car_changes[part.value] = round(new_val - cur, 2)
 
-        # Reset PU wear & quotas + slight PU reg change
+        # Reset per-car PU wear & quotas + slight PU reg change (including customer PU sub-packages)
         for pu_part in PowerUnitPart:
             team.power_unit.wear[pu_part.value] = 0.0
             team.power_unit.units_used[pu_part.value] = 1
+            for seat in (1, 2):
+                team.power_unit.wear_for_seat(seat)[pu_part.value] = 0.0
+                team.power_unit.units_used_for_seat(seat)[pu_part.value] = 1
             cur_pu = team.power_unit.get_part(pu_part)
             pu_shield = team.power_unit.next_season_research.get(pu_part.value, 0.0)
             new_pu = round(max(50.0, min(98.0, cur_pu - cur_pu * (regulation_change_severity * 0.45) + pu_shield)), 2)
             team.power_unit.set_part(pu_part, new_pu)
             team.power_unit.next_season_research[pu_part.value] = 0.0
+        for aux_pkg in ("cooling_package", "ers_mapping", "reliability"):
+            cur_aux = float(getattr(team.power_unit, aux_pkg))
+            aux_shield = team.power_unit.next_season_research.get(aux_pkg, 0.0)
+            if aux_shield > 0.0 or regulation_change_severity > 0.0:
+                new_aux = round(
+                    max(50.0, min(98.0, cur_aux - cur_aux * (regulation_change_severity * 0.25) + aux_shield)),
+                    2,
+                )
+                setattr(team.power_unit, aux_pkg, new_aux)
+            team.power_unit.next_season_research[aux_pkg] = 0.0
 
         # Driver Rerater (age curve: <=25 grows towards potential, >=34 gradual decline)
         driver_changes: list[dict] = []
@@ -321,8 +355,10 @@ def rollover_season(
                 setattr(drv, attr, max(45, min(99, cur_a + delta)))
             driver_changes.append({"driver": drv.code, "age": drv.age, "delta_ovr": round(drv.overall - old_ovr, 1)})
 
-        # Refresh pit crew fatigue
+        # Clear any undelivered old-regulation upgrades and refresh pit crew fatigue
+        team.pending_upgrades.clear()
         team.pit_crew.fatigue = 10.0
+        team.pit_crew.last_trained_round_count = -1
 
         report[team.code] = {
             "wcc_position": pos,

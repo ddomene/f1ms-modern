@@ -145,10 +145,26 @@ class ArithNode(ExprNode):
         return lf + rf if self.op == "+" else lf - rf
 
 
+MAX_ORDER_LENGTH = 512
+MAX_EXPR_DEPTH = 32
+MAX_ORDERS_PER_SHEET = 60
+
+
 class _ExprParser:
     def __init__(self, tokens: list[Token]) -> None:
         self.tokens = tokens
         self.idx = 0
+        self.depth = 0
+
+    def _enter(self) -> None:
+        self.depth += 1
+        if self.depth > MAX_EXPR_DEPTH:
+            raise OrderSyntaxError(
+                f"Expresión demasiado anidada (máximo {MAX_EXPR_DEPTH} niveles)."
+            )
+
+    def _exit(self) -> None:
+        self.depth -= 1
 
     def peek(self) -> Token | None:
         return self.tokens[self.idx] if self.idx < len(self.tokens) else None
@@ -185,7 +201,11 @@ class _ExprParser:
     def parse_not(self) -> ExprNode:
         if (tok := self.peek()) and tok.kind == "NOT":
             self.consume("NOT")
-            return UnaryNotNode(self.parse_not())
+            self._enter()
+            try:
+                return UnaryNotNode(self.parse_not())
+            finally:
+                self._exit()
         return self.parse_comparison()
 
     def parse_comparison(self) -> ExprNode:
@@ -209,7 +229,11 @@ class _ExprParser:
             raise OrderSyntaxError("Expresión vacía o incompleta.")
         if tok.kind == "LPAREN":
             self.consume("LPAREN")
-            node = self.parse_or()
+            self._enter()
+            try:
+                node = self.parse_or()
+            finally:
+                self._exit()
             self.consume("RPAREN")
             return node
         if tok.kind == "NUMBER":
@@ -275,7 +299,14 @@ def _parse_action(action_str: str) -> tuple[bool, OrderAction]:
         comp = _COMPOUND_LOOKUP.get(rest[0].upper())
         if not comp:
             raise OrderSyntaxError(f"Compuesto desconocido en PIT: '{rest[0]}'.")
-        fuel = float(rest[1]) if len(rest) >= 2 else None
+        fuel: float | None = None
+        if len(rest) >= 2:
+            try:
+                fuel = float(rest[1])
+            except ValueError as exc:
+                raise OrderSyntaxError(f"Cantidad de combustible inválida en PIT: '{rest[1]}'.") from exc
+            if not (0.0 <= fuel <= 115.0):
+                raise OrderSyntaxError(f"Combustible extra en PIT fuera de rango (0–115 kg): '{fuel}'.")
         return once, OrderAction(kind="PIT", seat=seat, value=comp, extra_fuel_kg=fuel)
 
     if verb == "PACE":
@@ -311,6 +342,8 @@ def _parse_action(action_str: str) -> tuple[bool, OrderAction]:
 def parse_order(line: str, index: int = 0) -> CompiledOrder:
     """Compile a single 'IF <expr> THEN [ONCE] <action>' line into an AST."""
     text = line.strip()
+    if len(text) > MAX_ORDER_LENGTH:
+        raise OrderSyntaxError(f"Orden demasiado larga (máximo {MAX_ORDER_LENGTH} caracteres).")
     m = re.match(r"^IF\s+(.+?)\s+THEN\s+(.+)$", text, flags=re.IGNORECASE)
     if not m:
         raise OrderSyntaxError(f"Sintaxis inválida (se esperaba 'IF ... THEN ...'): {text}")
@@ -328,6 +361,8 @@ def compile_orders(lines: list[str]) -> list[CompiledOrder]:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("//"):
             continue
+        if len(compiled) >= MAX_ORDERS_PER_SHEET:
+            raise OrderSyntaxError(f"Máximo de {MAX_ORDERS_PER_SHEET} órdenes condicionales por estrategia excedido.")
         compiled.append(parse_order(stripped, index=idx))
     return compiled
 

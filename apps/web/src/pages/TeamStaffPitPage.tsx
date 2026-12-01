@@ -13,12 +13,21 @@ export const TeamStaffPitPage: React.FC<Props> = ({ teams, selectedTeamId, onCha
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  async function loadTeam(tid: string) {
-    setTeam(await api.getTeam(tid));
-  }
-
   useEffect(() => {
-    if (selectedTeamId) loadTeam(selectedTeamId).catch((e) => setErr(e.message));
+    if (!selectedTeamId) return;
+    let cancelled = false;
+    setErr(null);
+    api
+      .getTeam(selectedTeamId)
+      .then((data) => {
+        if (!cancelled) setTeam(data);
+      })
+      .catch((e) => {
+        if (!cancelled) setErr(e.message);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedTeamId]);
 
   async function runPitTraining(focus: string) {
@@ -38,14 +47,19 @@ export const TeamStaffPitPage: React.FC<Props> = ({ teams, selectedTeamId, onCha
 
   async function downloadTxt() {
     if (!team) return;
-    const text = await api.exportTeamTxt(team.id);
-    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${team.code.toLowerCase()}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setErr(null);
+    try {
+      const text = await api.exportTeamTxt(team.id);
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${team.code.toLowerCase()}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (ex: any) {
+      setErr(ex.message);
+    }
   }
 
   if (!team) return <div className="card">Selecciona una escudería.</div>;
@@ -127,7 +141,10 @@ export const TeamStaffPitPage: React.FC<Props> = ({ teams, selectedTeamId, onCha
                   <td className="mono">{d.str_start}</td>
                   <td className="mono">{d.con}</td>
                   <td className="mono">{d.fbk}</td>
-                  <td className="mono">{d.contract_years}a (${(d.salary_usd / 1_000_000).toFixed(1)}M)</td>
+                  <td className="mono">
+                    {d.contract_years}a (
+                    {d.salary_usd == null ? "Confidencial" : `$${(d.salary_usd / 1_000_000).toFixed(1)}M`})
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -220,7 +237,7 @@ export const TeamStaffPitPage: React.FC<Props> = ({ teams, selectedTeamId, onCha
           <div className="kpi-box">
             <div className="kpi-label">Fatiga de Mecánicos</div>
             <div className="kpi-value mono" style={{ color: pc.fatigue > 65 ? "#f87171" : "var(--amber)" }}>
-              {pc.fatigue}%
+              {Number(pc.fatigue).toFixed(1)}%
             </div>
           </div>
         </div>

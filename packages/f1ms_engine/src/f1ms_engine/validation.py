@@ -62,15 +62,29 @@ def validate_strategy_sheet(
             if not (0 <= v <= 100):
                 errors.append(f"Coche #{drv.seat}: parámetro de setup {k}={v} fuera de 0–100.")
 
-    # Validate AST orders
-    for idx, line in enumerate(sheet.raw_orders, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        try:
-            compile_orders([stripped])
-        except OrderSyntaxError as exc:
-            errors.append(f"Orden línea {idx}: {exc}")
+    # Validate AST orders (count cap + syntax/depth)
+    active_orders = [ln.strip() for ln in sheet.raw_orders if ln.strip() and not ln.strip().startswith("#")]
+    try:
+        compile_orders(active_orders)
+    except OrderSyntaxError as exc:
+        # Collect per-line diagnostics when possible
+        per_line_found = False
+        for idx, line in enumerate(sheet.raw_orders, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            try:
+                compile_orders([stripped])
+            except OrderSyntaxError as line_exc:
+                errors.append(f"Orden línea {idx}: {line_exc}")
+                per_line_found = True
+        if not per_line_found:
+            errors.append(str(exc))
+
+    # Reject tampered negative grid penalties
+    for seat_k, pen_v in sheet.grid_penalties.items():
+        if int(pen_v) < 0:
+            errors.append(f"Coche #{seat_k}: sanción en parrilla negativa no permitida ({pen_v}).")
 
     # Check PU quotas warnings
     for comp, quota in rules.pu_quotas.items():
